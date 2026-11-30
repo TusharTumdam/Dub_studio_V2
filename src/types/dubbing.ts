@@ -4,7 +4,7 @@ export type AdaptationStyle =
   | 'ott_natural_realism'
   | 'poetic_hindustani';
 
-export type GeminiVoiceId = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+export type VoicePersonaId = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 
 export type PipelineStageNumber = 1 | 2 | 3 | 4 | 5 | 6;
 
@@ -47,7 +47,7 @@ export interface IndianDialectOption {
 }
 
 export interface VoicePersona {
-  id: GeminiVoiceId;
+  id: VoicePersonaId;
   gender: 'male' | 'female';
   hindiName: string;
   archetype: string;
@@ -71,7 +71,7 @@ export interface DubbingSegment {
   emotionPrompt: string;
   indianDialect: IndianVocalDialect;
   humanBreathEnabled: boolean;
-  voiceId: GeminiVoiceId;
+  voiceId: VoicePersonaId;
   englishSyllables: number;
   hindiSyllables: number;
   generatedWavBase64?: string;
@@ -112,14 +112,12 @@ export interface ExternalProviderConfig {
   elevenLabsApiKey: string;
   elevenLabsVoiceId: string;
   elevenLabsModelId?: string;
-  useHighExpressiveGeminiTts: boolean; // Defaults to true (gemini-3.8-flash-tts) for realistic human breath & acting
   externalLipSyncEnabled: boolean;
   externalLipSyncEndpoint: string;
   externalLipSyncApiKey: string;
   nvidiaEnabled: boolean;
   nvidiaApiKey: string;
   nvidiaModel: string;
-  geminiApiKey?: string;
 }
 
 export interface SampleReelPreset {
@@ -131,7 +129,7 @@ export interface SampleReelPreset {
   durationSeconds: number;
   recommendedStyle: AdaptationStyle;
   defaultDialect: IndianVocalDialect;
-  defaultVoice: GeminiVoiceId;
+  defaultVoice: VoicePersonaId;
   visualTheme: {
     primaryHue: string;
     accentColor: string;

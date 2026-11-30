@@ -358,7 +358,7 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
 
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n`));
     if (typeof sourceLanguage === 'string' && sourceLanguage !== 'auto') {
-      parts.push(Buffer.from(`--${boundary}\\r\\nContent-Disposition: form-data; name="language"\\r\\n\\r\\n${sourceLanguage}\\r\\n`));
+      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n${sourceLanguage}\r\n`));
     }
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n`));
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="timestamp_granularities[]"\r\n\r\nsegment\r\n`));

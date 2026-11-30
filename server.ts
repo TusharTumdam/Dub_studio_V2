@@ -36,19 +36,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-const DIALECT_PHONETIC_GUIDES: Record<string, string> = {
-  mumbai_cinema:
-    'Speak as a real, charismatic Indian human voice actor in a Mumbai studio. Use natural spoken Indian Hindi-Hinglish cadence, authentic retroflex consonants (ट, ड, ण), warm chest resonance, brisk natural conversational speed, and zero robotic or foreign accent.',
-  ott_gritty_real:
-    'Speak like a real, grounded Indian person in a realistic Indian OTT series or creator video. Use natural human flow, organic conversational rhythm, and warm human authenticity without artificial pauses.',
-  delhi_urban:
-    'Speak as a lively, engaging North Indian creator/storyteller from Delhi/Mumbai. Natural Indian human energy, smooth conversational flow, and effortless Hindi-Hinglish pronunciation.',
-  lucknowi_tehzeeb:
-    'Speak as a cultured Indian Hindustani narrator with warm, expressive Urdu/Hindi diction and smooth human delivery.',
-  pan_india_storyteller:
-    'Speak as a commanding Indian narrator with deep resonance, crisp pacing, and natural human articulation.',
-};
-
 /**
  * Polishes literal/stiff Hindi translations into natural spoken Indian human Hindi-Hinglish
  * and removes awkward mid-sentence punctuation that causes unnatural TTS delays.
@@ -571,112 +558,6 @@ Rules:
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Groq translation request failed.' });
-  }
-});
-
-const ELEVENLABS_VOICE_MAP: Record<string, string> = {
-  Charon: 'JBFqnCBsd6RMkjVDRZzb', // George - Warm narrative baritone
-  Puck: 'TX3LPaxmHKxFdv7VOQHJ', // Liam - Energetic creator voice
-  Kore: 'EXAVITQu4vr4xnSDxMaL', // Sarah - Expressive female voice
-  Fenrir: 'pNInz6obpgDQGcFmaJgB', // Adam - Deep trailer baritone
-  Zephyr: 'XrExE9yKIg1WjnnlVkGX', // Matilda - Calm documentary narrator
-};
-
-// Query ElevenLabs https://api.elevenlabs.io/v1/models and /v1/voices using server-side ELEVENLABS_API_KEY
-app.get('/api/elevenlabs/models', async (_req, res) => {
-  const apiKey = (process.env.ELEVENLABS_API_KEY || '').trim();
-  if (!apiKey) {
-    return res.json({
-      configured: false,
-      models: [
-        {
-          model_id: 'eleven_multilingual_v2',
-          name: 'Eleven Multilingual v2 (Hindi & Hinglish Studio)',
-          can_do_text_to_speech: true,
-        },
-        {
-          model_id: 'eleven_flash_v2_5',
-          name: 'Eleven Flash v2.5 (Ultra-Low Latency Hindi)',
-          can_do_text_to_speech: true,
-        },
-        {
-          model_id: 'eleven_turbo_v2_5',
-          name: 'Eleven Turbo v2.5 (Balanced Hindi Dubbing)',
-          can_do_text_to_speech: true,
-        },
-      ],
-      voices: Object.entries(ELEVENLABS_VOICE_MAP).map(([persona, voice_id]) => ({
-        voice_id,
-        name: `${persona} Studio Preset (${voice_id.slice(0, 6)}...)`,
-      })),
-    });
-  }
-
-  try {
-    const modelsRes = await fetch('https://api.elevenlabs.io/v1/models', {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        'xi-api-key': apiKey,
-      },
-    });
-
-    if (!modelsRes.ok) {
-      const errText = await modelsRes.text();
-      return res.status(modelsRes.status).json({
-        configured: true,
-        error: `ElevenLabs /v1/models returned ${modelsRes.status}: ${errText}`,
-      });
-    }
-
-    const rawModels: any[] = await modelsRes.json();
-    const ttsModels = rawModels
-      .filter((m) => m.can_do_text_to_speech)
-      .map((m) => ({
-        model_id: m.model_id,
-        name: m.name,
-        description: m.description,
-        supportsHindi: Array.isArray(m.languages)
-          ? m.languages.some((l: any) => l.language_id === 'hi' || /hindi/i.test(l.name || ''))
-          : true,
-      }));
-
-    let voicesList = Object.entries(ELEVENLABS_VOICE_MAP).map(([persona, voice_id]) => ({
-      voice_id,
-      name: `${persona} Studio Preset`,
-    }));
-
-    try {
-      const voicesRes = await fetch('https://api.elevenlabs.io/v1/voices', {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'xi-api-key': apiKey,
-        },
-      });
-      if (voicesRes.ok) {
-        const voicesData: any = await voicesRes.json();
-        if (Array.isArray(voicesData?.voices) && voicesData.voices.length > 0) {
-          voicesList = voicesData.voices.slice(0, 20).map((v: any) => ({
-            voice_id: v.voice_id,
-            name: `${v.name} (${v.category || 'voice'})`,
-          }));
-        }
-      }
-    } catch {
-      // Keep default voices list if /v1/voices fails
-    }
-
-    return res.json({
-      configured: true,
-      models: ttsModels.length > 0 ? ttsModels : rawModels,
-      voices: voicesList,
-    });
-  } catch (err: any) {
-    return res.status(500).json({
-      configured: true,
-      error: err?.message || 'Failed to query https://api.elevenlabs.io/v1/models',
-    });
   }
 });
 
@@ -1306,48 +1187,6 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   auditReport.summary.overallStatus = failed > 0 ? 'FAIL' : blocked > 0 ? 'BLOCKED' : 'PASS';
 
   return res.json(auditReport);
-});
-
-// Proxy endpoint for NVIDIA API chat completions (e.g. moonshotai/kimi-k3.1-pro)
-app.post('/api/nvidia/chat', async (req, res) => {
-  const { apiKey, model = 'moonshotai/kimi-k3.1-pro', messages, max_tokens = 16384, temperature = 0.7, top_p = 1.0 } = req.body || {};
-  const resolvedKey = (apiKey || process.env.NVIDIA_API_KEY || '').trim();
-  if (!resolvedKey) {
-    return res.status(400).json({ error: 'NVIDIA API key is required.' });
-  }
-
-  try {
-    const nvidiaRes = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${resolvedKey}`,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens,
-        temperature,
-        top_p,
-        stream: false,
-      }),
-    });
-
-    if (!nvidiaRes.ok) {
-      const errText = await nvidiaRes.text();
-      return res.status(nvidiaRes.status).json({
-        error: `NVIDIA API returned HTTP ${nvidiaRes.status}: ${errText}`,
-      });
-    }
-
-    const data = await nvidiaRes.json();
-    return res.json(data);
-  } catch (err: any) {
-    return res.status(500).json({
-      error: err?.message || 'Failed to connect to NVIDIA API endpoint.',
-    });
-  }
 });
 
 async function startServer() {

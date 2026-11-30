@@ -221,6 +221,11 @@ export default function App() {
 
   // Extracted Original AudioBuffer & Waveform
   const originalAudioBufferRef = useRef<AudioBuffer | null>(null);
+  // Keep completed 30-second transcription windows in memory so a 429/network failure can resume.
+  const transcriptionResumeRef = useRef<{ key: string; windows: Map<number, any[]> }>({
+    key: '',
+    windows: new Map(),
+  });
   const mixedMasterBufferRef = useRef<AudioBuffer | null>(null);
   const [extractedWavBase64, setExtractedWavBase64] = useState<string | null>(null);
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>(() =>
@@ -933,10 +938,20 @@ export default function App() {
       const windowSec = 30;
       const totalWindows = Math.ceil(targetDur / windowSec);
 
+      const resume = transcriptionResumeRef.current;
       for (let wIdx = 0; wIdx < totalWindows; wIdx++) {
         const offset = wIdx * windowSec;
         const winDur = Math.min(windowSec, targetDur - offset);
         if (winDur < 1.0) break;
+
+        const cachedWindow = resume.windows.get(wIdx);
+        if (cachedWindow) {
+          collectedRawSegs.push(...cachedWindow);
+          setStatusBanner(
+            `Stage 2: Resuming — reusing completed window ${wIdx + 1}/${totalWindows}.`
+          );
+          continue;
+        }
 
         setStatusBanner(
           `Stage 2: Transcribing full video audio (Window ${wIdx + 1}/${totalWindows}: ${Math.round(
@@ -947,26 +962,48 @@ export default function App() {
         await new Promise((r) => setTimeout(r, 0));
         const sliceWav = encodeAudioBufferToWav(fullAudioBuf, 16000, winDur, offset);
         const sliceB64 = arrayBufferToBase64(sliceWav);
+        let result: { ok: boolean; status: number; data: any } | null = null;
 
-        const { ok, status, data } = await safeFetchJson('/api/dubbing/transcribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64: sliceB64,
-            mimeType: 'audio/wav',
-            durationSeconds: winDur,
-            offsetSeconds: offset,
-            sourceLanguage,
-          }),
-        });
+        for (let attempt = 0; attempt < 6; attempt++) {
+          result = await safeFetchJson('/api/dubbing/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: sliceB64,
+              mimeType: 'audio/wav',
+              durationSeconds: winDur,
+              offsetSeconds: offset,
+              sourceLanguage,
+            }),
+          });
 
-        if (!ok) {
-          throw new Error(data?.error || `Transcription failed with HTTP status ${status}`);
+          if (result.ok) break;
+          const retryable = result.status === 429 || result.status >= 500;
+          if (!retryable || attempt === 5) break;
+
+          const serverDelay = Number(result.data?.retryAfterSeconds);
+          const backoffSeconds = Math.min(90, 5 * Math.pow(2, attempt));
+          const waitSeconds = Number.isFinite(serverDelay) && serverDelay > 0
+            ? Math.min(120, Math.max(serverDelay, backoffSeconds))
+            : backoffSeconds;
+          setStatusBanner(
+            `Groq rate limit/server busy (HTTP ${result.status}). Waiting ${Math.ceil(
+              waitSeconds
+            )}s before retry ${attempt + 2}/6...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
         }
 
-        if (Array.isArray(data?.segments) && data.segments.length > 0) {
-          collectedRawSegs.push(...data.segments);
+        if (!result?.ok) {
+          const detail = result?.data?.error || `Transcription failed with HTTP status ${result?.status || 500}`;
+          throw new Error(
+            `${detail} Completed windows are saved in this session; press Stage 2 again to resume without retranscribing them.`
+          );
         }
+
+        const windowSegments = Array.isArray(result.data?.segments) ? result.data.segments : [];
+        resume.windows.set(wIdx, windowSegments);
+        if (windowSegments.length > 0) collectedRawSegs.push(...windowSegments);
       }
     } else {
       const audioPayload = wavB64Override || extractedWavBase64;
@@ -1069,6 +1106,9 @@ export default function App() {
     });
 
     setSegments(nextSegments);
+    if (isCustomUpload && transcriptionResumeRef.current.windows.size > 0) {
+      transcriptionResumeRef.current.windows.clear();
+    }
     setStageStatus((prev) => ({ ...prev, 2: 'completed' }));
     setStatusBanner(
       `Stage 2 Complete: Transcribed ${nextSegments.length} timecoded dialogue segments across the full ${targetDur.toFixed(
@@ -1186,6 +1226,10 @@ export default function App() {
     setSourceType('upload');
     setUploadedVideoUrl(objectUrl);
     setUploadedFileName(file.name);
+    const resumeKey = `${file.name}:${file.size}:${file.lastModified}`;
+    if (transcriptionResumeRef.current.key !== resumeKey) {
+      transcriptionResumeRef.current = { key: resumeKey, windows: new Map() };
+    }
     setCurrentTime(0);
     setSourceLanguage('auto');
     setAdaptationStyle('conversational_hinglish');

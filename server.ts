@@ -387,6 +387,7 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
       mimeType = 'audio/wav',
       durationSeconds = 16,
       offsetSeconds = 0,
+      sourceLanguage = 'auto',
     } = req.body || {};
 
     const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
@@ -441,7 +442,7 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
 
     const data: any = await groqRes.json();
     const segments = Array.isArray(data?.segments) ? data.segments.map((s: any, idx: number) => ({
-      id: `seg-${idx + 1}`,
+      id: `seg-${Math.round(Number(offsetSeconds) * 1000)}-${idx + 1}`,
       speaker: 'Speaker 1',
       gender: 'male',
       startTime: Number((Number(s.start || 0) + Number(offsetSeconds)).toFixed(2)),

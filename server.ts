@@ -912,15 +912,13 @@ async function synthesizeWithGeminiFlashTts(
 }
 
 // Stage 4: Hindi speech synthesis through the verified Hugging Face Gradio Queue API.
-// KOKORO_BASE_URL must be the Space origin, e.g.
-// https://yyash393-kokoro-tts-hindi-hinglish.hf.space (no /v1 suffix).
 app.post('/api/dubbing/tts', async (req, res) => {
-  const { text, voiceName, speed = 1.0 } = req.body || {};
+  const { text, voiceName = 'hf_alpha', speed = 1.0 } = req.body || {};
   if (typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ error: 'Hindi text is required for voice synthesis.' });
   }
 
-  const baseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\\/$/, '');
+  const baseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
   if (!baseUrl) {
     return res.status(503).json({
       error: 'KOKORO_BASE_URL is missing from server-side environment secrets.',
@@ -929,31 +927,21 @@ app.post('/api/dubbing/tts', async (req, res) => {
     });
   }
 
-  // The tested Space supports these exact voice IDs. The current UI's legacy
-  // Gemini persona IDs are not valid Kokoro IDs, so use the verified hf_alpha.
   const validVoices = ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi'];
   const voice = validVoices.includes(voiceName) ? voiceName : 'hf_alpha';
   const normalizedSpeed = Math.min(2, Math.max(0.5, Number(speed) || 1.0));
-  const spokenHindi = text.trim();
 
   try {
-    // Gradio 5.49.1 requires queue submission, not a direct POST to /run/generate.
-    const queued = await withTimeout(
-      fetch(`${baseUrl}/gradio_api/call/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({
-          data: [spokenHindi, 'hi', voice, normalizedSpeed],
-        }),
-      }),
-      30000,
-      'Kokoro Gradio queue submission'
-    );
+    const queued = await withTimeout(fetch(baseUrl + '/gradio_api/call/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ data: [text.trim(), 'hi', voice, normalizedSpeed] }),
+    }), 30000, 'Kokoro Gradio queue submission');
 
     if (!queued.ok) {
       const detail = await queued.text();
       return res.status(502).json({
-        error: `Kokoro queue submission failed (HTTP ${queued.status}): ${detail.slice(0, 1200)}`,
+        error: 'Kokoro queue submission failed (HTTP ' + queued.status + '): ' + detail.slice(0, 1000),
         status: 'FAIL',
       });
     }
@@ -961,81 +949,57 @@ app.post('/api/dubbing/tts', async (req, res) => {
     const queuedData: any = await queued.json();
     const eventId = queuedData?.event_id;
     if (typeof eventId !== 'string' || !eventId) {
-      return res.status(502).json({
-        error: 'Kokoro Gradio queue response did not contain event_id.',
-        status: 'FAIL',
-      });
+      return res.status(502).json({ error: 'Kokoro queue response did not contain event_id.', status: 'FAIL' });
     }
 
-    const completed = await withTimeout(
-      fetch(`${baseUrl}/gradio_api/call/generate/${encodeURIComponent(eventId)}`, {
-        method: 'GET',
-        headers: { Accept: 'text/event-stream' },
-      }),
-      150000,
-      'Kokoro Gradio queue result'
-    );
+    const completed = await withTimeout(fetch(
+      baseUrl + '/gradio_api/call/generate/' + encodeURIComponent(eventId),
+      { method: 'GET', headers: { Accept: 'text/event-stream' } }
+    ), 150000, 'Kokoro Gradio queue result');
 
     if (!completed.ok) {
       const detail = await completed.text();
       return res.status(502).json({
-        error: `Kokoro queue result failed (HTTP ${completed.status}): ${detail.slice(0, 1200)}`,
+        error: 'Kokoro queue result failed (HTTP ' + completed.status + '): ' + detail.slice(0, 1000),
         status: 'FAIL',
       });
     }
 
     const eventStream = await completed.text();
-    const eventLines = eventStream.split(/\\r?\\n/);
-    let isCompleteEvent = false;
     let resultPayload: any = null;
-    for (let i = 0; i < eventLines.length; i++) {
-      if (eventLines[i].trim() === 'event: complete') isCompleteEvent = true;
-      if (isCompleteEvent && eventLines[i].startsWith('data:')) {
-        const jsonText = eventLines[i].slice(5).trim();
-        if (jsonText) {
-          try { resultPayload = JSON.parse(jsonText); } catch { resultPayload = null; }
+    let currentEvent = '';
+    for (const line of eventStream.split(/\r?\n/)) {
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:') && currentEvent === 'complete') {
+        try { resultPayload = JSON.parse(line.slice(5).trim()); } catch {
+          return res.status(502).json({ error: 'Kokoro returned invalid completion JSON.', status: 'FAIL' });
         }
         break;
-      }
-      if (eventLines[i].startsWith('event: error')) {
-        return res.status(502).json({
-          error: 'Kokoro Gradio queue reported an error while generating speech.',
-          status: 'FAIL',
-        });
+      } else if (currentEvent === 'error') {
+        return res.status(502).json({ error: 'Kokoro Gradio queue reported a synthesis error.', status: 'FAIL' });
       }
     }
 
     const fileData = Array.isArray(resultPayload) ? resultPayload[0] : null;
     const audioUrl = fileData?.url;
-    if (typeof audioUrl !== 'string' || !/^https?:\\/\\//i.test(audioUrl)) {
+    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
       return res.status(502).json({
-        error: 'Kokoro completed without a downloadable audio URL in its FileData result.',
+        error: 'Kokoro completed without a downloadable FileData URL.',
         status: 'FAIL',
       });
     }
 
-    const audioResponse = await withTimeout(
-      fetch(audioUrl, { method: 'GET' }),
-      60000,
-      'Kokoro WAV file download'
-    );
+    const audioResponse = await withTimeout(fetch(audioUrl), 60000, 'Kokoro WAV download');
     if (!audioResponse.ok) {
-      return res.status(502).json({
-        error: `Kokoro generated audio but file download failed (HTTP ${audioResponse.status}).`,
-        status: 'FAIL',
-      });
+      return res.status(502).json({ error: 'Kokoro audio download failed (HTTP ' + audioResponse.status + ').', status: 'FAIL' });
     }
 
     const audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
-    if (
-      audioBuffer.length <= 44 ||
-      audioBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
-      audioBuffer.toString('ascii', 8, 12) !== 'WAVE'
-    ) {
-      return res.status(502).json({
-        error: 'Kokoro response was not a valid RIFF/WAVE audio file.',
-        status: 'FAIL',
-      });
+    if (audioBuffer.length <= 44 ||
+        audioBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+        audioBuffer.toString('ascii', 8, 12) !== 'WAVE') {
+      return res.status(502).json({ error: 'Kokoro response is not a valid RIFF/WAVE file.', status: 'FAIL' });
     }
 
     const channels = audioBuffer.readUInt16LE(22);
@@ -1043,8 +1007,6 @@ app.post('/api/dubbing/tts', async (req, res) => {
     const bitsPerSample = audioBuffer.readUInt16LE(34);
     const dataBytes = audioBuffer.readUInt32LE(40);
     const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
-    const durationSeconds = bytesPerSecond > 0 ? Number((dataBytes / bytesPerSecond).toFixed(3)) : null;
-
     return res.json({
       audioBase64: audioBuffer.toString('base64'),
       mimeType: 'audio/wav',
@@ -1055,83 +1017,15 @@ app.post('/api/dubbing/tts', async (req, res) => {
       sampleRate,
       channels,
       bitsPerSample,
-      durationSeconds,
+      durationSeconds: bytesPerSecond > 0 ? Number((dataBytes / bytesPerSecond).toFixed(3)) : null,
       byteSize: audioBuffer.length,
       queueEventId: eventId,
       httpStatus: 200,
     });
   } catch (err: any) {
     return res.status(503).json({
-      error: `Kokoro TTS request failed: ${err?.message || 'Connection failed'}`,
+      error: 'Kokoro TTS request failed: ' + (err?.message || 'Connection failed'),
       status: 'BLOCKED',
-    });
-  }
-});
-
-// Endpoint: Instant Actor Audition Line for Voice Personas
-const AUDITION_LINES: Record<string, { hindi: string; desc: string }> = {
-  Charon: {
-    hindi: 'नमस्ते, मैं कबीर हूँ। एक गंभीर और दमदार लीड किरदार के लिए मेरी आवाज़ बिल्कुल मुकम्मल है।',
-    desc: 'Kabir - Deep Baritone Lead Male',
-  },
-  Fenrir: {
-    hindi: 'सुनिए, मैं विक्रम हूँ। एक्शन, थ्रिलर और हाई-टेंशन डायलॉग्स में मेरी आवाज़ में पूरा दम दिखेगा।',
-    desc: 'Vikram - Gritty Action Baritone Male',
-  },
-  Puck: {
-    hindi: 'अरे हाय दोस्तों! मैं रोहन हूँ। एकदम मस्त, एनर्जेटिक और नेचुरल बातचीत के लिए मेरी आवाज़ तैयार है।',
-    desc: 'Rohan - Youthful Energetic Male',
-  },
-  Kore: {
-    hindi: 'नमस्ते, मैं आर्या हूँ। कहानी की हर नाज़ुक भावना और संजीदा इमोशन को मैं अपनी आवाज़ से ज़िंदा करूँगी।',
-    desc: 'Arya - Expressive Cinematic Lead Female',
-  },
-  Zephyr: {
-    hindi: 'नमस्कार, मैं मीरा हूँ। किसी भी खूबसूरत कहानी या डॉक्यूमेंट्री के लिए मेरी आवाज़ दिल को छू लेगी।',
-    desc: 'Meera - Warm Melodic Storyteller Female',
-  },
-};
-
-app.post('/api/dubbing/audition-voice', async (req, res) => {
-  const { voiceId = 'Charon' } = req.body || {};
-  const safeVoice = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'].includes(voiceId)
-    ? voiceId
-    : 'Charon';
-
-  const audition = AUDITION_LINES[safeVoice] || AUDITION_LINES.Charon;
-  const cacheKey = `audition::${safeVoice}`;
-  if (ttsMemoryCache.has(cacheKey)) {
-    return res.json({
-      ...ttsMemoryCache.get(cacheKey),
-      voiceId: safeVoice,
-      text: audition.hindi,
-      desc: audition.desc,
-    });
-  }
-
-  try {
-    const isFemale = safeVoice === 'Kore' || safeVoice === 'Zephyr';
-    const stylePrompt = isFemale
-      ? 'Expressive native Indian female cinema dubbing artist with clear feminine warmth and natural diction.'
-      : 'Authentic native Indian male cinema dubbing actor with deep chest resonance and Mumbai studio diction.';
-
-    const ttsAudition = await synthesizeWithGeminiFlashTts(
-      audition.hindi,
-      safeVoice,
-      stylePrompt,
-      false
-    );
-    const payload = {
-      ...ttsAudition,
-      voiceId: safeVoice,
-      text: audition.hindi,
-      desc: audition.desc,
-    };
-    ttsMemoryCache.set(cacheKey, payload);
-    return res.json(payload);
-  } catch (err: any) {
-    return res.status(500).json({
-      error: err?.message || 'Failed to audition voice with Gemini TTS.',
     });
   }
 });

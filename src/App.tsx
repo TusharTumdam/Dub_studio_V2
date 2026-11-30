@@ -25,7 +25,7 @@ import {
   AudioMixConfig,
   DubbingSegment,
   ExternalProviderConfig,
-  GeminiVoiceId,
+  VoicePersonaId,
   GlobalSourceLanguage,
   IndianVocalDialect,
   PipelineStageNumber,
@@ -211,7 +211,7 @@ export default function App() {
   const [indianDialect, setIndianDialect] = useState<IndianVocalDialect>(
     STUDIO_SAMPLE_REELS[0].defaultDialect
   );
-  const [globalVoiceId, setGlobalVoiceId] = useState<GeminiVoiceId>(
+  const [globalVoiceId, setGlobalVoiceId] = useState<VoicePersonaId>(
     STUDIO_SAMPLE_REELS[0].defaultVoice
   );
   const originalPitchHzRef = useRef<number>(134);
@@ -231,7 +231,7 @@ export default function App() {
   const [segments, setSegments] = useState<DubbingSegment[]>(() =>
     STUDIO_SAMPLE_REELS[0].segments.map((s, idx) => {
       const gen = inferCharacterGender(s.speaker, s.englishText);
-      const assignedVoice: GeminiVoiceId =
+      const assignedVoice: VoicePersonaId =
         gen === 'female'
           ? ['Kore', 'Zephyr'].includes(STUDIO_SAMPLE_REELS[0].defaultVoice)
             ? STUDIO_SAMPLE_REELS[0].defaultVoice
@@ -304,7 +304,6 @@ export default function App() {
     elevenLabsApiKey: '',
     elevenLabsVoiceId: 'JBFqnCBsd6RMkjVDRZzb',
     elevenLabsModelId: 'eleven_multilingual_v2',
-    useHighExpressiveGeminiTts: true,
     externalLipSyncEnabled: false,
     externalLipSyncEndpoint: '',
     externalLipSyncApiKey: '',
@@ -330,7 +329,7 @@ export default function App() {
     if (proj.sourceLanguage) setSourceLanguage(proj.sourceLanguage as GlobalSourceLanguage);
     if (proj.adaptationStyle) setAdaptationStyle(proj.adaptationStyle as AdaptationStyle);
     if (proj.indianDialect) setIndianDialect(proj.indianDialect as IndianVocalDialect);
-    if (proj.globalVoiceId) setGlobalVoiceId(proj.globalVoiceId as GeminiVoiceId);
+    if (proj.globalVoiceId) setGlobalVoiceId(proj.globalVoiceId as VoicePersonaId);
     if (proj.durationSeconds) updateDurationSeconds(proj.durationSeconds);
     if (loadedSegs && loadedSegs.length > 0) {
       setSegments(loadedSegs);
@@ -443,7 +442,7 @@ export default function App() {
   // Synthesize a single segment's realistic Indian Hindi WAV via /api/dubbing/tts
   const synthesizeSegmentHelper = async (
     seg: DubbingSegment,
-    lockedVoiceOverride?: GeminiVoiceId
+    lockedVoiceOverride?: VoicePersonaId
   ): Promise<DubbingSegment> => {
     let textToSpeak = (seg.hindiDevanagari || seg.hinglishRoman || '').trim();
     if (!textToSpeak && seg.englishText?.trim()) {
@@ -506,24 +505,24 @@ export default function App() {
   const runStage4To6VoiceAndMix = useCallback(
     async (
       segsInput?: DubbingSegment[],
-      lockedVoiceOverride?: GeminiVoiceId
+      lockedVoiceOverride?: VoicePersonaId
     ): Promise<AudioBuffer | null> => {
       const targetSegs = segsInput || segments;
       if (targetSegs.length === 0) return null;
 
-      const MALE_VOICES: GeminiVoiceId[] = ['Charon', 'Fenrir', 'Puck'];
-      const FEMALE_VOICES: GeminiVoiceId[] = ['Kore', 'Zephyr'];
+      const MALE_VOICES: VoicePersonaId[] = ['Charon', 'Fenrir', 'Puck'];
+      const FEMALE_VOICES: VoicePersonaId[] = ['Kore', 'Zephyr'];
       let maleCounter = 0;
       let femaleCounter = 0;
 
       // Character-locked voice map: normalizes speaker labels so the same character strictly retains 1 gender-accurate voice for the entire video
-      const characterVoiceLockMap = new Map<string, GeminiVoiceId>();
+      const characterVoiceLockMap = new Map<string, VoicePersonaId>();
       targetSegs.forEach((s) => {
         const gen = s.gender || inferCharacterGender(s.speaker, s.englishText);
         const canonicalKey = normalizeCanonicalSpeakerKey(s.speaker, gen);
         if (!characterVoiceLockMap.has(canonicalKey)) {
           if (gen === 'female') {
-            const preferredFemale: GeminiVoiceId =
+            const preferredFemale: VoicePersonaId =
               lockedVoiceOverride && FEMALE_VOICES.includes(lockedVoiceOverride)
                 ? lockedVoiceOverride
                 : s.voiceId && FEMALE_VOICES.includes(s.voiceId)
@@ -531,7 +530,7 @@ export default function App() {
                 : FEMALE_VOICES.includes(globalVoiceId)
                 ? globalVoiceId
                 : 'Kore';
-            const femalePool: GeminiVoiceId[] = [
+            const femalePool: VoicePersonaId[] = [
               preferredFemale,
               ...FEMALE_VOICES.filter((v) => v !== preferredFemale),
             ];
@@ -544,7 +543,7 @@ export default function App() {
             characterVoiceLockMap.set(canonicalKey, assignedFemale);
             femaleCounter++;
           } else {
-            const preferredMale: GeminiVoiceId =
+            const preferredMale: VoicePersonaId =
               lockedVoiceOverride && MALE_VOICES.includes(lockedVoiceOverride)
                 ? lockedVoiceOverride
                 : s.voiceId && MALE_VOICES.includes(s.voiceId)
@@ -552,7 +551,7 @@ export default function App() {
                 : MALE_VOICES.includes(globalVoiceId)
                 ? globalVoiceId
                 : 'Charon';
-            const malePool: GeminiVoiceId[] = [
+            const malePool: VoicePersonaId[] = [
               preferredMale,
               ...MALE_VOICES.filter((v) => v !== preferredMale),
             ];
@@ -847,7 +846,7 @@ export default function App() {
     setSegments(
       reel.segments.map((s, idx) => {
         const gen = inferCharacterGender(s.speaker, s.englishText);
-        const assignedVoice: GeminiVoiceId =
+        const assignedVoice: VoicePersonaId =
           gen === 'female'
             ? ['Kore', 'Zephyr'].includes(reel.defaultVoice)
               ? reel.defaultVoice
@@ -919,7 +918,7 @@ export default function App() {
     wavB64Override?: string,
     clipDurOverride?: number,
     isCustomUpload = sourceType === 'upload',
-    preferredLeadVoice?: GeminiVoiceId
+    preferredLeadVoice?: VoicePersonaId
   ): Promise<DubbingSegment[]> => {
     const targetDur = clipDurOverride || durationSecondsRef.current;
 
@@ -965,7 +964,6 @@ export default function App() {
             durationSeconds: winDur,
             offsetSeconds: offset,
             sourceLanguage,
-            geminiApiKey: providerConfig.geminiApiKey,
           }),
         });
 
@@ -999,7 +997,6 @@ export default function App() {
           offsetSeconds: 0,
           sourceLanguage,
           fallbackTranscript,
-          geminiApiKey: providerConfig.geminiApiKey,
         }),
       });
 
@@ -1021,19 +1018,19 @@ export default function App() {
       }
     }
 
-    const speakerVoiceMap = new Map<string, GeminiVoiceId>();
+    const speakerVoiceMap = new Map<string, VoicePersonaId>();
     const speakerGenderMap = new Map<string, 'male' | 'female'>();
-    const primaryMaleVoice: GeminiVoiceId =
+    const primaryMaleVoice: VoicePersonaId =
       preferredLeadVoice && ['Charon', 'Fenrir', 'Puck'].includes(preferredLeadVoice)
         ? preferredLeadVoice
         : ['Charon', 'Fenrir', 'Puck'].includes(globalVoiceId)
         ? globalVoiceId
         : 'Charon';
-    const maleVoicePool: GeminiVoiceId[] = [
+    const maleVoicePool: VoicePersonaId[] = [
       primaryMaleVoice,
-      ...(['Charon', 'Fenrir', 'Puck'] as GeminiVoiceId[]).filter((v) => v !== primaryMaleVoice),
+      ...(['Charon', 'Fenrir', 'Puck'] as VoicePersonaId[]).filter((v) => v !== primaryMaleVoice),
     ];
-    const femaleVoicePool: GeminiVoiceId[] = ['Kore', 'Zephyr'];
+    const femaleVoicePool: VoicePersonaId[] = ['Kore', 'Zephyr'];
     let mIdx = 0;
     let fIdx = 0;
 

@@ -108,16 +108,9 @@ export interface AudioMixConfig {
 }
 
 export interface ExternalProviderConfig {
-  elevenLabsEnabled: boolean;
-  elevenLabsApiKey: string;
-  elevenLabsVoiceId: string;
-  elevenLabsModelId?: string;
   externalLipSyncEnabled: boolean;
   externalLipSyncEndpoint: string;
   externalLipSyncApiKey: string;
-  nvidiaEnabled: boolean;
-  nvidiaApiKey: string;
-  nvidiaModel: string;
 }
 
 export interface SampleReelPreset {

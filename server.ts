@@ -474,14 +474,30 @@ Rules:
       throw new Error('Groq translation returned invalid non-array JSON structure.');
     }
 
-    const polishedAdapted = adapted.map((item: any) => ({
-      id: item.id,
-      hindiDevanagari: polishToNaturalSpokenIndianHindi(item.hindiDevanagari || '').devanagari,
-      hinglishRoman: item.hinglishRoman || item.hindiDevanagari || '',
-      emotionPrompt: item.emotionPrompt || 'Natural conversational Indian voiceover',
-      hindiSyllables: item.hindiSyllables || 10,
-      englishSyllables: item.englishSyllables || 10,
-    }));
+    const expectedIds = segments.map((seg: any) => String(seg.id || ''));
+    const adaptedIds = adapted.map((item: any) => String(item?.id || ''));
+    if (adapted.length !== segments.length ||
+        new Set(adaptedIds).size !== adaptedIds.length ||
+        expectedIds.some((id: string) => !id || !adaptedIds.includes(id))) {
+      throw new Error('Groq translation did not preserve every segment ID exactly one-to-one.');
+    }
+
+    const adaptedById = new Map<string, any>(adapted.map((item: any) => [String(item.id), item]));
+    const polishedAdapted = segments.map((source: any) => {
+      const item = adaptedById.get(String(source.id));
+      const hindi = polishToNaturalSpokenIndianHindi(String(item?.hindiDevanagari || '')).devanagari;
+      if (!hindi || !/[\u0900-\u097F]/.test(hindi)) {
+        throw new Error('Groq returned missing or non-Devanagari Hindi for segment ' + source.id + '.');
+      }
+      return {
+        id: source.id,
+        hindiDevanagari: hindi,
+        hinglishRoman: String(item?.hinglishRoman || hindi),
+        emotionPrompt: String(item?.emotionPrompt || 'Natural conversational Indian voiceover'),
+        hindiSyllables: Number(item?.hindiSyllables) || Math.max(6, Math.round(hindi.length / 2.6)),
+        englishSyllables: Number(item?.englishSyllables) || Math.max(6, Math.round(String(source.englishText || '').length / 3.2)),
+      };
+    });
 
     return res.json({
       adapted: polishedAdapted,

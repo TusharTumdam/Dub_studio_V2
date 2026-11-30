@@ -356,16 +356,36 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
     }
 
     const data: any = await groqRes.json();
-    const segments = Array.isArray(data?.segments) ? data.segments.map((s: any, idx: number) => ({
-      id: `seg-${Math.round(Number(offsetSeconds) * 1000)}-${idx + 1}`,
-      speaker: 'Speaker 1',
-      gender: 'male',
-      startTime: Number((Number(s.start || 0) + Number(offsetSeconds)).toFixed(2)),
-      endTime: Number((Number(s.end || 5) + Number(offsetSeconds)).toFixed(2)),
-      englishText: (s.text || '').trim(),
-    })) : [];
+    const segments = Array.isArray(data?.segments)
+      ? data.segments
+          .filter((s: any) =>
+            typeof s?.start === 'number' &&
+            typeof s?.end === 'number' &&
+            Number.isFinite(s.start) &&
+            Number.isFinite(s.end) &&
+            s.end > s.start &&
+            typeof s?.text === 'string' &&
+            s.text.trim().length > 0
+          )
+          .map((s: any, idx: number) => ({
+            id: 'seg-' + Math.round(Number(offsetSeconds) * 1000) + '-' + (idx + 1),
+            speaker: 'Speaker 1',
+            gender: 'male',
+            startTime: Number((s.start + Number(offsetSeconds)).toFixed(2)),
+            endTime: Number((s.end + Number(offsetSeconds)).toFixed(2)),
+            englishText: s.text.trim(),
+          }))
+      : [];
 
-    const rawTranscript = data?.text || segments.map((s: any) => s.englishText).join(' ');
+    const rawTranscript = typeof data?.text === 'string' ? data.text.trim() : '';
+    if (!rawTranscript || segments.length === 0) {
+      return res.status(422).json({
+        error: 'Groq Whisper returned no timestamped speech segments for this audio chunk. No synthetic transcript or timestamps were created.',
+        status: 'FAIL',
+        providerUsed: 'groq_whisper',
+        model: 'whisper-large-v3-turbo',
+      });
+    }
 
     return res.json({
       segments,

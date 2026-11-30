@@ -143,6 +143,18 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
                 className="accent-amber-500 w-4 h-4"
               />
             </label>
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
+              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                Custom Google Gemini API Key (Fixes 401 Unauthenticated)
+              </label>
+              <input
+                type="password"
+                placeholder="AIzaSy..."
+                value={config.geminiApiKey || ''}
+                onChange={(e) => onUpdateConfig({ geminiApiKey: e.target.value })}
+                className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-800 dark:text-slate-200 font-mono"
+              />
+            </div>
           </div>
 
           {/* Optional External Provider 1: ElevenLabs /v1/models & Multilingual v2 */}

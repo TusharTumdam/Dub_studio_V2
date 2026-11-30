@@ -5,7 +5,11 @@ let sharedAudioCtx: AudioContext | null = null;
 export function getAudioContext(): AudioContext {
   if (!sharedAudioCtx) {
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    sharedAudioCtx = new AudioCtx({ sampleRate: 24000 });
+    try {
+      sharedAudioCtx = new AudioCtx({ sampleRate: 24000 });
+    } catch {
+      sharedAudioCtx = new AudioCtx();
+    }
   }
   if (sharedAudioCtx.state === 'suspended') {
     sharedAudioCtx.resume().catch(() => {});
@@ -45,37 +49,45 @@ export function encodeAudioBufferToWav(
   buffer: AudioBuffer,
   targetSampleRate?: number,
   maxDurationSeconds?: number,
-  startOffsetSeconds = 0
+  startOffsetSeconds = 0,
+  outputChannels = 1
 ): ArrayBuffer {
-  const numChannels = 1; // Mono 16-bit WAV for clean AI transcription and stems
+  const numChannels = Math.min(outputChannels, buffer.numberOfChannels);
   const sampleRate = targetSampleRate || buffer.sampleRate;
-  const rawChannelData = buffer.getChannelData(0);
+  
   const startSample = Math.min(
-    rawChannelData.length,
+    buffer.length,
     Math.max(0, Math.floor(startOffsetSeconds * buffer.sampleRate))
   );
   const maxSourceSamples = maxDurationSeconds
     ? Math.min(
-        rawChannelData.length,
+        buffer.length,
         startSample + Math.floor(maxDurationSeconds * buffer.sampleRate)
       )
-    : rawChannelData.length;
-  const channelData = rawChannelData.subarray(startSample, maxSourceSamples);
+    : buffer.length;
+  const sampleCount = maxSourceSamples - startSample;
 
-  let samples = channelData;
-  if (sampleRate !== buffer.sampleRate) {
-    const ratio = buffer.sampleRate / sampleRate;
-    const newLength = Math.round(channelData.length / ratio);
-    samples = new Float32Array(newLength);
-    for (let i = 0; i < newLength; i++) {
-      const srcIdx = Math.min(channelData.length - 1, Math.floor(i * ratio));
-      samples[i] = channelData[srcIdx];
+  const channelsData: Float32Array[] = [];
+  for (let c = 0; c < numChannels; c++) {
+    const rawCh = buffer.getChannelData(c).subarray(startSample, maxSourceSamples);
+    if (sampleRate !== buffer.sampleRate) {
+      const ratio = buffer.sampleRate / sampleRate;
+      const newLength = Math.round(rawCh.length / ratio);
+      const resampled = new Float32Array(newLength);
+      for (let i = 0; i < newLength; i++) {
+        const srcIdx = Math.min(rawCh.length - 1, Math.floor(i * ratio));
+        resampled[i] = rawCh[srcIdx];
+      }
+      channelsData.push(resampled);
+    } else {
+      channelsData.push(rawCh);
     }
   }
 
+  const finalLength = channelsData[0].length;
   const bytesPerSample = 2;
   const blockAlign = numChannels * bytesPerSample;
-  const dataSize = samples.length * blockAlign;
+  const dataSize = finalLength * blockAlign;
   const arrayBuffer = new ArrayBuffer(44 + dataSize);
   const view = new DataView(arrayBuffer);
 
@@ -100,10 +112,12 @@ export function encodeAudioBufferToWav(
   view.setUint32(40, dataSize, true);
 
   let offset = 44;
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    offset += 2;
+  for (let i = 0; i < finalLength; i++) {
+    for (let c = 0; c < numChannels; c++) {
+      const s = Math.max(-1, Math.min(1, channelsData[c][i] || 0));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
   }
 
   return arrayBuffer;
@@ -1279,4 +1293,66 @@ export function parseSrtToDubbingSegments(
 
   return segments;
 }
+
+/**
+ * Robustly extracts an AudioBuffer from an uploaded video or audio file (MP4, WebM, MKV, MOV, WAV, MP3)
+ * using AudioContext.decodeAudioData first, with a fallback via HTML5 media element source if container demuxing fails.
+ */
+export async function extractAudioFromMediaFile(file: File, objectUrl: string): Promise<AudioBuffer> {
+  const ctx = getAudioContext();
+  try {
+    const arrayBuf = await file.arrayBuffer();
+    return await ctx.decodeAudioData(arrayBuf.slice(0));
+  } catch (primaryErr: any) {
+    return new Promise((resolve, reject) => {
+      const mediaEl = document.createElement('video');
+      mediaEl.preload = 'auto';
+      mediaEl.muted = false;
+      mediaEl.src = objectUrl;
+
+      mediaEl.oncanplaythrough = async () => {
+        try {
+          const duration = Number.isFinite(mediaEl.duration) ? mediaEl.duration : 10;
+          const source = ctx.createMediaElementSource(mediaEl);
+          const dest = ctx.createMediaStreamDestination();
+          source.connect(dest);
+          
+          const recorder = new MediaRecorder(dest.stream);
+          const chunks: Blob[] = [];
+          recorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) chunks.push(e.data);
+          };
+          recorder.onstop = async () => {
+            try {
+              const blob = new Blob(chunks, { type: 'audio/webm' });
+              const arrayBuf = await blob.arrayBuffer();
+              const decoded = await ctx.decodeAudioData(arrayBuf);
+              resolve(decoded);
+            } catch (decodeErr: any) {
+              reject(new Error(`Failed to decode recorded media stream: ${decodeErr?.message || 'Unknown error'}`));
+            }
+          };
+
+          recorder.start();
+          mediaEl.currentTime = 0;
+          mediaEl.play().catch(() => {});
+          
+          setTimeout(() => {
+            try {
+              mediaEl.pause();
+              if (recorder.state !== 'inactive') recorder.stop();
+            } catch {}
+          }, Math.ceil(duration * 1000) + 500);
+        } catch (err: any) {
+          reject(new Error(`Failed to extract audio stream from media container: ${primaryErr?.message || err?.message}`));
+        }
+      };
+
+      mediaEl.onerror = () => {
+        reject(new Error(`Could not decode audio track from "${file.name}". Please ensure the file contains a valid audio/video track.`));
+      };
+    });
+  }
+}
+
 

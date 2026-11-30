@@ -116,6 +116,10 @@ export interface ExternalProviderConfig {
   externalLipSyncEnabled: boolean;
   externalLipSyncEndpoint: string;
   externalLipSyncApiKey: string;
+  nvidiaEnabled: boolean;
+  nvidiaApiKey: string;
+  nvidiaModel: string;
+  geminiApiKey?: string;
 }
 
 export interface SampleReelPreset {

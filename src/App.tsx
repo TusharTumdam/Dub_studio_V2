@@ -48,6 +48,7 @@ import {
   readSubtitleFileAsText,
   renderMixedMasterBuffer,
   synthesizeSampleReelAudioBuffer,
+  extractAudioFromMediaFile,
 } from './utils/audioEngine';
 import { VideoMonitor } from './components/VideoMonitor';
 import { ScriptStudio } from './components/ScriptStudio';
@@ -307,6 +308,9 @@ export default function App() {
     externalLipSyncEnabled: false,
     externalLipSyncEndpoint: '',
     externalLipSyncApiKey: '',
+    nvidiaEnabled: false,
+    nvidiaApiKey: '',
+    nvidiaModel: 'moonshotai/kimi-k3.1-pro',
   });
 
   // Firebase Auth & Project Persistence
@@ -452,6 +456,7 @@ export default function App() {
             sourceLanguage,
             indianDialect: seg.indianDialect || indianDialect,
             segments: [seg],
+            geminiApiKey: providerConfig.geminiApiKey,
           }),
         });
         if (tOk && tData?.adapted?.[0]?.hindiDevanagari) {
@@ -477,6 +482,7 @@ export default function App() {
         indianDialect: seg.indianDialect || indianDialect,
         useScreenplayModel: providerConfig.useHighExpressiveGeminiTts,
         originalPitchHz: originalPitchHzRef.current,
+        geminiApiKey: providerConfig.geminiApiKey,
         elevenLabsConfig: providerConfig.elevenLabsEnabled
           ? {
               enabled: true,
@@ -946,7 +952,7 @@ export default function App() {
     // For uploaded videos with a decoded AudioBuffer, transcribe in compact 30-second 8kHz windows
     if (isCustomUpload && fullAudioBuf && fullAudioBuf.duration > 32) {
       const windowSec = 30;
-      const totalWindows = Math.min(4, Math.ceil(targetDur / windowSec));
+      const totalWindows = Math.ceil(targetDur / windowSec);
 
       for (let wIdx = 0; wIdx < totalWindows; wIdx++) {
         const offset = wIdx * windowSec;
@@ -960,10 +966,10 @@ export default function App() {
         );
 
         await new Promise((r) => setTimeout(r, 0));
-        const sliceWav = encodeAudioBufferToWav(fullAudioBuf, 8000, winDur, offset);
+        const sliceWav = encodeAudioBufferToWav(fullAudioBuf, 16000, winDur, offset);
         const sliceB64 = arrayBufferToBase64(sliceWav);
 
-        const { ok, data } = await safeFetchJson('/api/dubbing/transcribe', {
+        const { ok, status, data } = await safeFetchJson('/api/dubbing/transcribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -972,10 +978,15 @@ export default function App() {
             durationSeconds: winDur,
             offsetSeconds: offset,
             sourceLanguage,
+            geminiApiKey: providerConfig.geminiApiKey,
           }),
         });
 
-        if (ok && Array.isArray(data?.segments) && data.segments.length > 0) {
+        if (!ok) {
+          throw new Error(data?.error || `Transcription failed with HTTP status ${status}`);
+        }
+
+        if (Array.isArray(data?.segments) && data.segments.length > 0) {
           collectedRawSegs.push(...data.segments);
         }
       }
@@ -991,7 +1002,7 @@ export default function App() {
         )}s video dialogue...`
       );
 
-      const { ok, data } = await safeFetchJson('/api/dubbing/transcribe', {
+      const { ok, status, data } = await safeFetchJson('/api/dubbing/transcribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1001,10 +1012,15 @@ export default function App() {
           offsetSeconds: 0,
           sourceLanguage,
           fallbackTranscript,
+          geminiApiKey: providerConfig.geminiApiKey,
         }),
       });
 
-      if (ok && Array.isArray(data?.segments)) {
+      if (!ok) {
+        throw new Error(data?.error || `Transcription failed with HTTP status ${status}`);
+      }
+
+      if (Array.isArray(data?.segments)) {
         collectedRawSegs.push(...data.segments);
       }
     }
@@ -1012,21 +1028,7 @@ export default function App() {
     let rawSegs = collectedRawSegs;
     if (rawSegs.length === 0) {
       if (isCustomUpload) {
-        // Construct timed cues based on the actual duration of the user's uploaded video
-        // NEVER fall back to selectedReel.segments (which contains the Sci-Fi sample trailer)!
-        const cueDuration = 6.0;
-        const totalCues = Math.max(1, Math.min(24, Math.ceil(targetDur / cueDuration)));
-        rawSegs = Array.from({ length: totalCues }).map((_, i) => {
-          const s = Number((i * cueDuration).toFixed(2));
-          const e = Number(Math.min(targetDur, (i + 1) * cueDuration - 0.2).toFixed(2));
-          return {
-            startTime: s,
-            endTime: e,
-            speaker: 'Speaker 1',
-            detectedLanguage: sourceLanguage === 'auto' ? 'Original Video Dialogue' : sourceLanguage,
-            englishText: `[Video Dialogue Cue ${i + 1}]`,
-          };
-        });
+        throw new Error('No audible speech detected in the uploaded video. Please verify the video contains audible speech.');
       } else {
         rawSegs = selectedReel.segments;
       }
@@ -1143,6 +1145,7 @@ export default function App() {
             style: targetStyle,
             sourceLanguage,
             indianDialect: targetDialect,
+            geminiApiKey: providerConfig.geminiApiKey,
             segments: batch.map((s) => ({
               id: s.id,
               startTime: s.startTime,
@@ -1241,14 +1244,11 @@ export default function App() {
 
       let decodedAudio: AudioBuffer;
       try {
-        const arrayBuf = await file.arrayBuffer();
-        decodedAudio = await ctx.decodeAudioData(arrayBuf.slice(0));
-      } catch {
-        // Fallback if container codec cannot be decoded directly via decodeAudioData
-        decodedAudio = synthesizeSampleReelAudioBuffer({
-          ...selectedReel,
-          durationSeconds: Math.max(16, mediaMetadataDur || selectedReel.durationSeconds),
-        });
+        decodedAudio = await extractAudioFromMediaFile(file, objectUrl);
+      } catch (err: any) {
+        throw new Error(
+          err?.message || `Could not decode audio from "${file.name}". Please ensure the file contains a valid audio/video track (MP4, WebM, MKV, WAV, MP3).`
+        );
       }
 
       originalAudioBufferRef.current = decodedAudio;
@@ -1274,7 +1274,7 @@ export default function App() {
       // Only encode initial <=32s clip at compact 8kHz here; longer videos are windowed in runStage2Transcribe without blocking UI
       let base64Wav = '';
       if (decodedAudio.duration <= 32) {
-        const wavArrayBuffer = encodeAudioBufferToWav(decodedAudio, 8000, 32, 0);
+        const wavArrayBuffer = encodeAudioBufferToWav(decodedAudio, 16000, 32, 0);
         base64Wav = arrayBufferToBase64(wavArrayBuffer);
         setExtractedWavBase64(base64Wav);
       }
@@ -1537,16 +1537,21 @@ export default function App() {
 
   // Download Master Mixed Hindi Stem (.wav)
   const handleDownloadMasterWav = async () => {
-    if (!originalAudioBufferRef.current) return;
     let master = mixedMasterBufferRef.current;
     if (!master) {
       master = await rebuildMasterMix(segments, mixConfig);
     }
-    const targetBuf = master || originalAudioBufferRef.current;
+    const hasAnyWav = segments.some((s) => Boolean(s.generatedWavBase64));
+    if (!hasAnyWav || !master) {
+      setErrorMessage('Please generate valid Hindi dubbing audio (run Stage 4) before downloading the Master Hindi WAV.');
+      return;
+    }
     const wavArrayBuf = encodeAudioBufferToWav(
-      targetBuf,
+      master,
       24000,
-      Math.min(300, targetBuf.duration)
+      Math.min(300, master.duration),
+      0,
+      2
     );
     const blob = new Blob([wavArrayBuf], { type: 'audio/wav' });
     const url = URL.createObjectURL(blob);
@@ -1612,6 +1617,13 @@ export default function App() {
       const ctx = getAudioContext();
       await ctx.resume();
 
+      const hasAnyWav = segments.some((s) => Boolean(s.generatedWavBase64));
+      if (!hasAnyWav && !mixedMasterBufferRef.current) {
+        setErrorMessage('Please generate valid Hindi dubbing audio (run Stage 4) before exporting the video.');
+        setIsExportingVideo(false);
+        return;
+      }
+
       let masterAudio = mixedMasterBufferRef.current;
       const missingAnySegmentAudio = segments.some((s) => !s.generatedWavBase64);
       if (missingAnySegmentAudio || !masterAudio) {
@@ -1621,7 +1633,12 @@ export default function App() {
           masterAudio = await rebuildMasterMix(segments, mixConfig);
         }
       }
-      const audioToMux = masterAudio || originalAudioBufferRef.current;
+      const audioToMux = masterAudio;
+      if (!audioToMux) {
+        setErrorMessage('Export failed: No valid Hindi dubbing audio generated.');
+        setIsExportingVideo(false);
+        return;
+      }
 
       const streamDest = ctx.createMediaStreamDestination();
       const audioSource = ctx.createBufferSource();
@@ -1635,9 +1652,14 @@ export default function App() {
         ...streamDest.stream.getAudioTracks(),
       ]);
 
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
+      const mimeType = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,mp4a.40.2')
+        ? 'video/mp4;codecs=avc1,mp4a.40.2'
+        : MediaRecorder.isTypeSupported('video/mp4')
+        ? 'video/mp4'
+        : MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
         ? 'video/webm;codecs=vp9,opus'
         : 'video/webm';
+      const fileExtension = mimeType.includes('mp4') ? 'mp4' : 'webm';
 
       const recorder = new MediaRecorder(combinedStream, { mimeType });
       const chunks: BlobPart[] = [];
@@ -1723,10 +1745,10 @@ export default function App() {
       const url = URL.createObjectURL(videoBlob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `chitravani_hindi_dubbed_video.webm`;
+      a.download = `chitravani_hindi_dubbed_video.${fileExtension}`;
       a.click();
       URL.revokeObjectURL(url);
-      setStatusBanner('Export Complete: Downloaded your Hindi dubbed video (.webm).');
+      setStatusBanner(`Export Complete: Downloaded your Hindi dubbed video (.${fileExtension}).`);
     } catch (err: any) {
       setErrorMessage(
         err?.message ||

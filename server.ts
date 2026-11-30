@@ -911,80 +911,158 @@ async function synthesizeWithGeminiFlashTts(
   throw lastErr || new Error('All Gemini TTS models currently unavailable or rate limited.');
 }
 
-// Stage 4: Realistic Indian Human Voice Synthesis with Locked Character Voice Identity
+// Stage 4: Hindi speech synthesis through the verified Hugging Face Gradio Queue API.
+// KOKORO_BASE_URL must be the Space origin, e.g.
+// https://yyash393-kokoro-tts-hindi-hinglish.hf.space (no /v1 suffix).
 app.post('/api/dubbing/tts', async (req, res) => {
-  const {
-    text,
-    voiceName = 'hi_female',
-    kokoroConfig,
-  } = req.body || {};
-
-  if (!text || typeof text !== 'string' || !text.trim()) {
+  const { text, voiceName, speed = 1.0 } = req.body || {};
+  if (typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ error: 'Hindi text is required for voice synthesis.' });
   }
 
-  const rawKokoroBase = (process.env.KOKORO_BASE_URL || kokoroConfig?.baseUrl || '').trim();
-  const kokoroBaseUrl = rawKokoroBase.replace(/\/v1\/?$/, '').replace(/\/$/, '');
-  const kokoroApiKey = (process.env.KOKORO_API_KEY || kokoroConfig?.apiKey || '').trim();
-
-  if (!rawKokoroBase) {
+  const baseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\\/$/, '');
+  if (!baseUrl) {
     return res.status(503).json({
-      error: 'Kokoro TTS service is unconfigured. KOKORO_BASE_URL is missing from server-side environment secrets. Gemini fallback is strictly disabled.',
+      error: 'KOKORO_BASE_URL is missing from server-side environment secrets.',
       status: 'BLOCKED',
+      code: 'CONFIGURATION_MISSING',
     });
   }
 
-  const cleanSpokenHindi = polishToNaturalSpokenIndianHindi(text).devanagari;
+  // The tested Space supports these exact voice IDs. The current UI's legacy
+  // Gemini persona IDs are not valid Kokoro IDs, so use the verified hf_alpha.
+  const validVoices = ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi'];
+  const voice = validVoices.includes(voiceName) ? voiceName : 'hf_alpha';
+  const normalizedSpeed = Math.min(2, Math.max(0.5, Number(speed) || 1.0));
+  const spokenHindi = text.trim();
 
   try {
-    // 1. Inspect Kokoro service health / voices
-    let healthy = false;
-    try {
-      const healthRes = await fetch(`${kokoroBaseUrl}/health`, {
-        method: 'GET',
-      } as any);
-      healthy = healthRes.ok;
-    } catch {
-      healthy = false;
-    }
-
-    // 2. Call Kokoro TTS endpoint
-    const ttsRes = await fetch(`${kokoroBaseUrl}/v1/audio/speech`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(kokoroApiKey ? { 'Authorization': `Bearer ${kokoroApiKey}`, 'x-api-key': kokoroApiKey } : {}),
-      },
-      body: JSON.stringify({
-        model: 'kokoro',
-        input: cleanSpokenHindi,
-        voice: voiceName || 'hf_alpha',
-        lang_code: 'h',
-        response_format: 'wav',
+    // Gradio 5.49.1 requires queue submission, not a direct POST to /run/generate.
+    const queued = await withTimeout(
+      fetch(`${baseUrl}/gradio_api/call/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          data: [spokenHindi, 'hi', voice, normalizedSpeed],
+        }),
       }),
-    });
+      30000,
+      'Kokoro Gradio queue submission'
+    );
 
-    if (!ttsRes.ok) {
-      const errText = await ttsRes.text();
-      return res.status(ttsRes.status).json({
-        error: `Kokoro TTS service error (HTTP ${ttsRes.status}): ${errText}`,
+    if (!queued.ok) {
+      const detail = await queued.text();
+      return res.status(502).json({
+        error: `Kokoro queue submission failed (HTTP ${queued.status}): ${detail.slice(0, 1200)}`,
         status: 'FAIL',
       });
     }
 
-    const arrayBuffer = await ttsRes.arrayBuffer();
-    const base64Audio = Buffer.from(arrayBuffer).toString('base64');
+    const queuedData: any = await queued.json();
+    const eventId = queuedData?.event_id;
+    if (typeof eventId !== 'string' || !eventId) {
+      return res.status(502).json({
+        error: 'Kokoro Gradio queue response did not contain event_id.',
+        status: 'FAIL',
+      });
+    }
+
+    const completed = await withTimeout(
+      fetch(`${baseUrl}/gradio_api/call/generate/${encodeURIComponent(eventId)}`, {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+      }),
+      150000,
+      'Kokoro Gradio queue result'
+    );
+
+    if (!completed.ok) {
+      const detail = await completed.text();
+      return res.status(502).json({
+        error: `Kokoro queue result failed (HTTP ${completed.status}): ${detail.slice(0, 1200)}`,
+        status: 'FAIL',
+      });
+    }
+
+    const eventStream = await completed.text();
+    const eventLines = eventStream.split(/\\r?\\n/);
+    let isCompleteEvent = false;
+    let resultPayload: any = null;
+    for (let i = 0; i < eventLines.length; i++) {
+      if (eventLines[i].trim() === 'event: complete') isCompleteEvent = true;
+      if (isCompleteEvent && eventLines[i].startsWith('data:')) {
+        const jsonText = eventLines[i].slice(5).trim();
+        if (jsonText) {
+          try { resultPayload = JSON.parse(jsonText); } catch { resultPayload = null; }
+        }
+        break;
+      }
+      if (eventLines[i].startsWith('event: error')) {
+        return res.status(502).json({
+          error: 'Kokoro Gradio queue reported an error while generating speech.',
+          status: 'FAIL',
+        });
+      }
+    }
+
+    const fileData = Array.isArray(resultPayload) ? resultPayload[0] : null;
+    const audioUrl = fileData?.url;
+    if (typeof audioUrl !== 'string' || !/^https?:\\/\\//i.test(audioUrl)) {
+      return res.status(502).json({
+        error: 'Kokoro completed without a downloadable audio URL in its FileData result.',
+        status: 'FAIL',
+      });
+    }
+
+    const audioResponse = await withTimeout(
+      fetch(audioUrl, { method: 'GET' }),
+      60000,
+      'Kokoro WAV file download'
+    );
+    if (!audioResponse.ok) {
+      return res.status(502).json({
+        error: `Kokoro generated audio but file download failed (HTTP ${audioResponse.status}).`,
+        status: 'FAIL',
+      });
+    }
+
+    const audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
+    if (
+      audioBuffer.length <= 44 ||
+      audioBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+      audioBuffer.toString('ascii', 8, 12) !== 'WAVE'
+    ) {
+      return res.status(502).json({
+        error: 'Kokoro response was not a valid RIFF/WAVE audio file.',
+        status: 'FAIL',
+      });
+    }
+
+    const channels = audioBuffer.readUInt16LE(22);
+    const sampleRate = audioBuffer.readUInt32LE(24);
+    const bitsPerSample = audioBuffer.readUInt16LE(34);
+    const dataBytes = audioBuffer.readUInt32LE(40);
+    const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
+    const durationSeconds = bytesPerSecond > 0 ? Number((dataBytes / bytesPerSecond).toFixed(3)) : null;
+
     return res.json({
-      audioBase64: base64Audio,
+      audioBase64: audioBuffer.toString('base64'),
       mimeType: 'audio/wav',
-      provider: 'kokoro',
-      model: 'kokoro-tts',
+      provider: 'kokoro-gradio-queue',
+      model: 'kokoro-hindi',
+      voice,
+      language: 'hi',
+      sampleRate,
+      channels,
+      bitsPerSample,
+      durationSeconds,
+      byteSize: audioBuffer.length,
+      queueEventId: eventId,
       httpStatus: 200,
-      healthy,
     });
   } catch (err: any) {
     return res.status(503).json({
-      error: `Kokoro TTS unavailable: ${err?.message || 'Connection failed'}`,
+      error: `Kokoro TTS request failed: ${err?.message || 'Connection failed'}`,
       status: 'BLOCKED',
     });
   }

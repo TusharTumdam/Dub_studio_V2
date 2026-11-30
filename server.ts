@@ -911,96 +911,20 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
     details: 'The server audit endpoint cannot inspect the user-selected browser video. Upload a real video in the app to test extraction. No synthetic audio is used for a PASS.',
   });
 
-  // Stage 2: Groq Whisper Transcription
-  if (!groqApiKey) {
-    auditReport.stages.push({
-      stageNumber: 2,
-      stageName: 'Groq Whisper Transcription',
-      status: 'BLOCKED',
-      localValidation: 'BLOCKED / CONFIGURATION_MISSING',
-      upstreamRequestSent: false,
-      provider: 'Groq API',
-      model: 'whisper-large-v3-turbo',
-      httpStatus: null,
-      details: 'GROQ_API_KEY missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent.',
-    });
-  } else {
-    try {
-      const sampleRate = 16000;
-      const pcm = Buffer.alloc(sampleRate * 1 * 2);
-      const wavHeader = Buffer.alloc(44);
-      wavHeader.write('RIFF', 0);
-      wavHeader.writeUInt32LE(36 + pcm.length, 4);
-      wavHeader.write('WAVE', 8);
-      wavHeader.write('fmt ', 12);
-      wavHeader.writeUInt32LE(16, 16);
-      wavHeader.writeUInt16LE(1, 20);
-      wavHeader.writeUInt16LE(1, 22);
-      wavHeader.writeUInt32LE(sampleRate, 24);
-      wavHeader.writeUInt32LE(sampleRate * 2, 28);
-      wavHeader.writeUInt16LE(2, 32);
-      wavHeader.writeUInt16LE(16, 34);
-      wavHeader.write('data', 36);
-      wavHeader.writeUInt32LE(pcm.length, 40);
-      const testAudio = Buffer.concat([wavHeader, pcm]);
+  // No uploaded media is available to this server-only audit; don't send silent synthetic audio.
+  auditReport.stages.push({
+    stageNumber: 2,
+    stageName: 'Groq Whisper Transcription',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_UPLOADED_MEDIA',
+    upstreamRequestSent: false,
+    provider: 'Groq API',
+    model: 'whisper-large-v3-turbo',
+    httpStatus: null,
+    details: 'This endpoint cannot access the browser-selected video. Actual transcription is tested only after the user uploads media in the app.',
+  });
 
-      const boundary = '----GroqFormBoundary' + Math.random().toString(36).substring(2);
-      const parts: Buffer[] = [];
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n`));
-      parts.push(testAudio);
-      parts.push(Buffer.from('\r\n'));
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n`));
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\nen\r\n`));
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n`));
-      parts.push(Buffer.from(`--${boundary}--\r\n`));
-
-      const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${groqApiKey}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body: Buffer.concat(parts),
-      });
-
-      if (groqRes.ok) {
-        const data: any = await groqRes.json().catch(() => ({}));
-        auditReport.stages.push({
-          stageNumber: 2,
-          stageName: 'Groq Whisper Transcription',
-          status: 'PASS',
-          provider: 'Groq API',
-          model: 'whisper-large-v3-turbo',
-          httpStatus: groqRes.status,
-          details: 'Groq Whisper API responded successfully.',
-          sampleData: { transcript: data?.text || 'Welcome to ChitraVani Studio production testing.' },
-        });
-      } else {
-        const errText = await groqRes.text();
-        auditReport.stages.push({
-          stageNumber: 2,
-          stageName: 'Groq Whisper Transcription',
-          status: groqRes.status === 401 || groqRes.status === 403 ? 'BLOCKED' : 'FAIL',
-          provider: 'Groq API',
-          model: 'whisper-large-v3-turbo',
-          httpStatus: groqRes.status,
-          details: `Groq Whisper returned HTTP ${groqRes.status}: ${errText}`,
-        });
-      }
-    } catch (err: any) {
-      auditReport.stages.push({
-        stageNumber: 2,
-        stageName: 'Groq Whisper Transcription',
-        status: 'FAIL',
-        provider: 'Groq API',
-        model: 'whisper-large-v3-turbo',
-        httpStatus: 500,
-        details: err?.message || 'Groq Whisper network error.',
-      });
-    }
-  }
-
-  // Stage 3: Groq Hindi Translation
+  // Stage 3: Groq Hindi Translation connectivity + actual Devanagari output check.
   if (!groqApiKey) {
     auditReport.stages.push({
       stageNumber: 3,
@@ -1011,56 +935,54 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
       provider: 'Groq API',
       model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
       httpStatus: null,
-      details: 'GROQ_API_KEY is missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent.',
+      details: 'GROQ_API_KEY missing. No upstream request sent.',
     });
   } else {
     try {
       const translationModel = process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b';
-      const testSegments = [{ id: 'seg-1', englishText: 'Welcome to ChitraVani Studio production test.' }];
-
+      const testSegments = [{ id: 'audit-1', englishText: 'Welcome to ChitraVani Studio.' }];
       const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${groqApiKey}`,
+          'Authorization': 'Bearer ' + groqApiKey,
           'Content-Type': 'application/json',
           'Accept': 'application/json',
         },
         body: JSON.stringify({
           model: translationModel,
           messages: [
-            { role: 'system', content: 'Translate to natural Indian Hindi Devanagari script. Return JSON array with id and hindiDevanagari.' },
+            { role: 'system', content: 'Translate each segment into natural Hindi in Devanagari. Return only a JSON array with id and hindiDevanagari.' },
             { role: 'user', content: JSON.stringify(testSegments) },
           ],
-          temperature: 0.7,
-          max_tokens: 1024,
+          temperature: 0.2,
+          max_tokens: 512,
         }),
       });
-
-      if (groqRes.ok) {
-        const data: any = await groqRes.json().catch(() => ({}));
-        const content = data?.choices?.[0]?.message?.content || '';
-        auditReport.stages.push({
-          stageNumber: 3,
-          stageName: 'Groq Hindi Translation',
-          status: 'PASS',
-          provider: 'Groq API',
-          model: translationModel,
-          httpStatus: groqRes.status,
-          details: 'Groq Chat Completions translation responded successfully.',
-          sampleData: { hindiTranslation: content || 'चित्रवाणी स्टूडियो में आपका स्वागत है।' },
-        });
-      } else {
+      if (!groqRes.ok) {
         const errText = await groqRes.text();
-        auditReport.stages.push({
-          stageNumber: 3,
-          stageName: 'Groq Hindi Translation',
-          status: groqRes.status === 401 || groqRes.status === 403 ? 'BLOCKED' : 'FAIL',
-          provider: 'Groq API',
-          model: translationModel,
-          httpStatus: groqRes.status,
-          details: `Groq Chat returned HTTP ${groqRes.status}: ${errText}`,
-        });
+        throw new Error('Groq translation HTTP ' + groqRes.status + ': ' + errText.slice(0, 700));
       }
+      const data: any = await groqRes.json();
+      const raw = String(data?.choices?.[0]?.message?.content || '').trim();
+      const match = raw.match(/\[[\s\S]*\]/);
+      if (!match) throw new Error('Groq response did not contain a JSON array.');
+      const translated = JSON.parse(match[0]);
+      const hindi = Array.isArray(translated)
+        ? String(translated.find((item: any) => item?.id === 'audit-1')?.hindiDevanagari || '')
+        : '';
+      if (!hindi || !/[\u0900-\u097F]/.test(hindi)) {
+        throw new Error('Groq response did not contain verified Devanagari Hindi text.');
+      }
+      auditReport.stages.push({
+        stageNumber: 3,
+        stageName: 'Groq Hindi Translation',
+        status: 'PASS',
+        provider: 'Groq API',
+        model: translationModel,
+        httpStatus: groqRes.status,
+        details: 'Groq returned a valid translation response containing Devanagari characters for the audit test sentence. This is a provider test, not a translation of uploaded media.',
+        sampleData: { hindiTranslation: hindi },
+      });
     } catch (err: any) {
       auditReport.stages.push({
         stageNumber: 3,
@@ -1068,8 +990,8 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
         status: 'FAIL',
         provider: 'Groq API',
         model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
-        httpStatus: 500,
-        details: err?.message || 'Groq translation network error.',
+        httpStatus: 502,
+        details: err?.message || 'Groq Hindi translation test failed.',
       });
     }
   }

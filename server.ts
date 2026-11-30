@@ -312,12 +312,19 @@ async function waitForGroqWhisperSlot(): Promise<void> {
 }
 
 function parseRetryAfterSeconds(value: string | null): number {
-  if (!value) return 5;
+  if (!value) return 60; // RPM window fallback when Groq omits reset headers.
   const seconds = Number(value);
   if (Number.isFinite(seconds) && seconds >= 0) return Math.min(120, seconds);
+  const duration = value.trim().match(/^(\\d+(?:\\.\\d+)?)\\s*(ms|s|m)$/i);
+  if (duration) {
+    const amount = Number(duration[1]);
+    const unit = duration[2].toLowerCase();
+    const multiplier = unit === 'm' ? 60 : unit === 'ms' ? 0.001 : 1;
+    return Math.max(1, Math.min(120, amount * multiplier));
+  }
   const dateMs = Date.parse(value);
   if (Number.isFinite(dateMs)) return Math.max(1, Math.min(120, (dateMs - Date.now()) / 1000));
-  return 5;
+  return 60;
 }
 
 // Stage 2: Groq Whisper Transcription
@@ -379,7 +386,7 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
     if (!groqRes.ok) {
       const errText = await groqRes.text();
       const retryAfterSeconds = groqRes.status === 429
-        ? parseRetryAfterSeconds(groqRes.headers.get('retry-after'))
+        ? parseRetryAfterSeconds(groqRes.headers.get('retry-after') || groqRes.headers.get('x-ratelimit-reset-requests'))
         : undefined;
       return res.status(groqRes.status).json({
         error: `Groq Whisper API error (HTTP ${groqRes.status}): ${errText}`,

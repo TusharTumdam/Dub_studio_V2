@@ -300,16 +300,9 @@ export default function App() {
   // External Provider Configuration
   const [isProviderModalOpen, setIsProviderModalOpen] = useState<boolean>(false);
   const [providerConfig, setProviderConfig] = useState<ExternalProviderConfig>({
-    elevenLabsEnabled: false,
-    elevenLabsApiKey: '',
-    elevenLabsVoiceId: 'JBFqnCBsd6RMkjVDRZzb',
-    elevenLabsModelId: 'eleven_multilingual_v2',
     externalLipSyncEnabled: false,
     externalLipSyncEndpoint: '',
     externalLipSyncApiKey: '',
-    nvidiaEnabled: false,
-    nvidiaApiKey: '',
-    nvidiaModel: 'moonshotai/kimi-k3.1-pro',
   });
 
   // Firebase Auth & Project Persistence

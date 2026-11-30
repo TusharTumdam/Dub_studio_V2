@@ -292,6 +292,34 @@ app.get('/api/dubbing/providers/status', async (_req, res) => {
   });
 });
 
+// Shared per-process pacing: stay below Groq's 20 RPM Whisper request ceiling.
+let lastGroqWhisperRequestAt = 0;
+let groqWhisperQueue: Promise<void> = Promise.resolve();
+
+async function waitForGroqWhisperSlot(): Promise<void> {
+  const previous = groqWhisperQueue;
+  let release!: () => void;
+  groqWhisperQueue = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    const elapsed = Date.now() - lastGroqWhisperRequestAt;
+    const waitMs = Math.max(0, 3300 - elapsed);
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    lastGroqWhisperRequestAt = Date.now();
+  } finally {
+    release();
+  }
+}
+
+function parseRetryAfterSeconds(value: string | null): number {
+  if (!value) return 5;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(120, seconds);
+  const dateMs = Date.parse(value);
+  if (Number.isFinite(dateMs)) return Math.max(1, Math.min(120, (dateMs - Date.now()) / 1000));
+  return 5;
+}
+
 // Stage 2: Groq Whisper Transcription
 app.post('/api/dubbing/transcribe', async (req, res) => {
   try {
@@ -338,6 +366,7 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
 
     const multipartBody = Buffer.concat(parts);
 
+    await waitForGroqWhisperSlot();
     const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
       method: 'POST',
       headers: {
@@ -349,9 +378,14 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
 
     if (!groqRes.ok) {
       const errText = await groqRes.text();
+      const retryAfterSeconds = groqRes.status === 429
+        ? parseRetryAfterSeconds(groqRes.headers.get('retry-after'))
+        : undefined;
       return res.status(groqRes.status).json({
         error: `Groq Whisper API error (HTTP ${groqRes.status}): ${errText}`,
         statusCode: groqRes.status,
+        retryAfterSeconds,
+        retryable: groqRes.status === 429 || groqRes.status >= 500,
       });
     }
 

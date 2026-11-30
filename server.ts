@@ -372,33 +372,22 @@ async function buildAccurateHindiFallback(
 }
 
 // Stage 2: Multilingual Global Audio Transcription covering 100% of the audio clip duration
-// Providers status endpoint
+// Provider status is configuration-only; the hosted Space does not expose a /health route.
 app.get('/api/dubbing/providers/status', async (_req, res) => {
-  const groqConfigured = Boolean(process.env.GROQ_API_KEY);
-  const kokoroConfigured = Boolean(process.env.KOKORO_BASE_URL);
-  let kokoroHealthy = false;
-
-  if (kokoroConfigured) {
-    try {
-      const healthRes = await fetch(`${process.env.KOKORO_BASE_URL!.replace(/\/$/, '')}/health`, {
-        method: 'GET',
-        timeout: 3000,
-      } as any);
-      kokoroHealthy = healthRes.ok;
-    } catch {
-      kokoroHealthy = false;
-    }
-  }
-
+  const groqConfigured = Boolean((process.env.GROQ_API_KEY || '').trim());
+  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
   return res.json({
     groq: {
       configured: groqConfigured,
-      model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
+      provider: 'Groq',
+      transcriptionModel: 'whisper-large-v3-turbo',
+      translationModel: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
     },
     kokoro: {
-      configured: kokoroConfigured,
-      baseUrl: process.env.KOKORO_BASE_URL || null,
-      healthy: kokoroHealthy,
+      configured: Boolean(kokoroBaseUrl),
+      provider: 'Kokoro Gradio Queue',
+      baseUrl: kokoroBaseUrl || null,
+      queueEndpoint: kokoroBaseUrl ? kokoroBaseUrl + '/gradio_api/call/generate' : null,
     },
   });
 });
@@ -415,8 +404,10 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
 
     const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
     if (!groqApiKey) {
-      return res.status(401).json({
-        error: 'GROQ_API_KEY is missing from server-side environment secrets. Please configure GROQ_API_KEY to use Groq Whisper transcription.',
+      return res.status(503).json({
+        error: 'GROQ_API_KEY is missing from server-side environment secrets.',
+        status: 'BLOCKED',
+        code: 'CONFIGURATION_MISSING',
       });
     }
 
@@ -497,8 +488,10 @@ app.post('/api/dubbing/translate', async (req, res) => {
 
     const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
     if (!groqApiKey) {
-      return res.status(401).json({
-        error: 'GROQ_API_KEY is missing from server-side environment secrets. Please configure GROQ_API_KEY to use Groq translation.',
+      return res.status(503).json({
+        error: 'GROQ_API_KEY is missing from server-side environment secrets.',
+        status: 'BLOCKED',
+        code: 'CONFIGURATION_MISSING',
       });
     }
 

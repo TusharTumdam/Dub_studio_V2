@@ -112,48 +112,20 @@ export const ProviderModal: React.FC<ProviderModalProps> = ({
         </div>
 
         <div className="p-5 space-y-5 max-h-[80vh] overflow-y-auto">
-          {/* Built-in Zero-Setup Pipeline Card */}
+          {/* Selected built-in provider pipeline */}
           <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4" />
-                Built-In Server-Side AI Engine (Active Out-of-the-Box)
+                Selected Pipeline: Groq + Kokoro
               </span>
-              <span className="text-xs font-mono text-slate-500">24kHz · 16-bit WAV</span>
+              <span className="text-xs font-mono text-slate-500">Hindi WAV</span>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              Stages 2, 3, and 4 run automatically via server-side Gemini models (
-              <code className="font-mono text-amber-600 dark:text-amber-400">gemini-3.1-flash-lite</code>,{' '}
-              <code className="font-mono text-amber-600 dark:text-amber-400">gemini-3.5-transcribe</code>, and{' '}
-              <code className="font-mono text-amber-600 dark:text-amber-400">
-                {config.useHighExpressiveGeminiTts ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts'}
-              </code>
-              ) with zero external setup required.
+              Stage 2 transcription uses Groq Whisper (whisper-large-v3-turbo). Stage 3 Hindi translation uses the configured Groq chat model. Stage 4 speech generation uses the Kokoro Hindi Space through its Gradio Queue API. Provider credentials are read server-side; do not enter Gemini keys here.
             </p>
-            <label className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 cursor-pointer">
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Use Flagship Screenplay Voice Design Model (gemini-3.8-flash-tts)
-              </span>
-              <input
-                type="checkbox"
-                checked={config.useHighExpressiveGeminiTts}
-                onChange={(e) =>
-                  onUpdateConfig({ useHighExpressiveGeminiTts: e.target.checked })
-                }
-                className="accent-amber-500 w-4 h-4"
-              />
-            </label>
-            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
-              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                Custom Google Gemini API Key (Fixes 401 Unauthenticated)
-              </label>
-              <input
-                type="password"
-                placeholder="AIzaSy..."
-                value={config.geminiApiKey || ''}
-                onChange={(e) => onUpdateConfig({ geminiApiKey: e.target.value })}
-                className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-800 dark:text-slate-200 font-mono"
-              />
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+              Kokoro voice currently selected: <code className="font-mono">hf_alpha</code> · Language: <code className="font-mono">hi</code> · Speed: <code className="font-mono">1.0</code>
             </div>
           </div>
 

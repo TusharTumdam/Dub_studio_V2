@@ -456,7 +456,6 @@ export default function App() {
             sourceLanguage,
             indianDialect: seg.indianDialect || indianDialect,
             segments: [seg],
-            geminiApiKey: providerConfig.geminiApiKey,
           }),
         });
         if (tOk && tData?.adapted?.[0]?.hindiDevanagari) {
@@ -467,7 +466,7 @@ export default function App() {
       } catch {}
     }
     if (!textToSpeak) {
-      textToSpeak = seg.englishText || 'नमस्ते दोस्तों';
+      throw new Error(`Hindi translation is missing for segment #${seg.index + 1}; refusing to synthesize English fallback.`);
     }
 
     const lockedVoice = lockedVoiceOverride || seg.voiceId || globalVoiceId;
@@ -477,20 +476,8 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: textToSpeak,
-        voiceName: lockedVoice,
-        emotionPrompt: seg.emotionPrompt,
-        indianDialect: seg.indianDialect || indianDialect,
-        useScreenplayModel: providerConfig.useHighExpressiveGeminiTts,
-        originalPitchHz: originalPitchHzRef.current,
-        geminiApiKey: providerConfig.geminiApiKey,
-        elevenLabsConfig: providerConfig.elevenLabsEnabled
-          ? {
-              enabled: true,
-              apiKey: providerConfig.elevenLabsApiKey,
-              voiceId: providerConfig.elevenLabsVoiceId,
-              modelId: providerConfig.elevenLabsModelId || 'eleven_multilingual_v2',
-            }
-          : undefined,
+        voiceName: 'hf_alpha',
+        speed: 1.0,
       }),
     });
 

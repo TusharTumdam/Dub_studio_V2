@@ -3,7 +3,6 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
-import { GoogleGenAI, Modality, ThinkingLevel } from '@google/genai';
 
 dotenv.config();
 
@@ -19,85 +18,6 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
   }
   next();
 });
-
-// In-memory cache for synthesized Hindi audio clips for instant replay & zero redundant API calls
-const ttsMemoryCache = new Map<
-  string,
-  { audioBase64: string; mimeType: string; provider: string }
->();
-
-// Track text and TTS models that hit daily quota limits (PerDay) so we skip them immediately without waiting
-const textModelCooldownUntil = new Map<string, number>();
-const ttsModelCooldownUntil = new Map<string, number>();
-
-let ttsRequestCounter = 0;
-
-function isTextModelAvailable(modelName: string): boolean {
-  const until = textModelCooldownUntil.get(modelName);
-  if (!until) return true;
-  if (Date.now() >= until) {
-    textModelCooldownUntil.delete(modelName);
-    return true;
-  }
-  return false;
-}
-
-function markTextModelRateLimited(modelName: string, errMessage = '') {
-  const isDailyLimit =
-    errMessage.includes('PerDay') || errMessage.includes('requests per day');
-  const cooldownMs = isDailyLimit ? 30 * 60 * 1000 : 15 * 1000;
-  textModelCooldownUntil.set(modelName, Date.now() + cooldownMs);
-}
-
-function isTtsModelAvailable(modelName: string): boolean {
-  const until = ttsModelCooldownUntil.get(modelName);
-  if (!until) return true;
-  if (Date.now() >= until) {
-    ttsModelCooldownUntil.delete(modelName);
-    return true;
-  }
-  return false;
-}
-
-function markTtsModelRateLimited(modelName: string, errMessage = '') {
-  const isDailyLimit =
-    errMessage.includes('PerDay') ||
-    errMessage.includes('requests per day') ||
-    errMessage.includes('GenerateRequestsPerDay');
-  const cooldownMs = isDailyLimit ? 60 * 60 * 1000 : 20 * 1000;
-  ttsModelCooldownUntil.set(modelName, Date.now() + cooldownMs);
-}
-
-const geminiKeyExists = Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
-console.log(`[Gemini Auth Diagnostic] GEMINI_API_KEY / GOOGLE_API_KEY exists: ${geminiKeyExists}`);
-
-function getGenAIClient(clientApiKey?: string) {
-  const apiKey = (clientApiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
-  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
-  delete process.env.GOOGLE_CLOUD_PROJECT;
-  delete process.env.GOOGLE_OAUTH_ACCESS_TOKEN;
-
-  if (!apiKey) {
-    throw new Error('Configuration Error: GEMINI_API_KEY is missing from server-side process.env. ADC, OAuth, service-account, and Firebase fallbacks are strictly disabled.');
-  }
-
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-function getVerifiedTranscriptionModels(): string[] {
-  return ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-2.5-pro', 'gemini-1.5-pro'];
-}
-
-function getVerifiedTranslationModels(): string[] {
-  return ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-2.5-pro', 'gemini-1.5-pro'];
-}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -155,54 +75,6 @@ function polishToNaturalSpokenIndianHindi(text: string): {
     .trim();
 
   return { devanagari: hi, roman: '' };
-}
-
-/**
- * Helper to call Gemini text/multimodal generation with automatic model cascade
- */
-async function generateTextWithCascade(params: {
-  contents: any;
-  systemInstruction?: string;
-  responseMimeType?: string;
-  timeoutMs?: number;
-  geminiApiKey?: string;
-}) {
-  const ai = getGenAIClient(params.geminiApiKey);
-  const candidateModels = getVerifiedTranslationModels();
-  let lastError: any = null;
-  const timeout = params.timeoutMs || 25000;
-
-  for (const modelName of candidateModels) {
-    if (!isTextModelAvailable(modelName)) {
-      continue;
-    }
-    try {
-      const config: Record<string, any> = {};
-      if (params.systemInstruction) config.systemInstruction = params.systemInstruction;
-      if (params.responseMimeType) config.responseMimeType = params.responseMimeType;
-
-      const result = await withTimeout(
-        ai.models.generateContent({
-          model: modelName,
-          contents: params.contents,
-          config,
-        }),
-        timeout,
-        modelName
-      );
-      if (!result?.text?.trim()) {
-        throw new Error(`Model ${modelName} returned empty text`);
-      }
-      return result;
-    } catch (err: any) {
-      lastError = err;
-      const msg = String(err?.message || '');
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        markTextModelRateLimited(modelName, msg);
-      }
-    }
-  }
-  throw lastError || new Error('All text models currently on cooldown');
 }
 
 /**
@@ -815,102 +687,6 @@ app.get('/api/elevenlabs/models', async (_req, res) => {
   }
 });
 
-function wrapPcmWithWavHeader(rawBuf: Buffer, sampleRate = 24000): Buffer {
-  if (rawBuf.length > 4 && rawBuf.toString('ascii', 0, 4) === 'RIFF') {
-    return rawBuf;
-  }
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + rawBuf.length, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(1, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28);
-  header.writeUInt16LE(2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(rawBuf.length, 40);
-  return Buffer.concat([header, rawBuf]);
-}
-
-/**
- * Synthesizes character-locked 24kHz Indian Hindi speech with genuine human acting & emotional reactions
- * using official Gemini 3.8 TTS models ('gemini-3.8-flash-lite-tts' and 'gemini-3.8-flash-tts').
- * Note: Unary generateContent returns a complete 24kHz mono 16-bit WAV file with 44-byte RIFF header.
- */
-async function synthesizeWithGeminiFlashTts(
-  spokenHindiText: string,
-  voiceName: string,
-  emotionPrompt = '',
-  useScreenplayModel = true,
-  geminiApiKey?: string
-): Promise<{ audioBase64: string; mimeType: string; provider: string }> {
-  const ai = getGenAIClient(geminiApiKey);
-  const safeVoice = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(voiceName)
-    ? voiceName
-    : 'Charon';
-
-  const hasVocalBursts = /<(laugh|gasp|breath)>/i.test(spokenHindiText);
-  const primaryModel = useScreenplayModel || hasVocalBursts ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
-  const secondaryModel = primaryModel === 'gemini-3.8-flash-tts' ? 'gemini-3.8-flash-lite-tts' : 'gemini-3.8-flash-tts';
-  const modelsToTry = [primaryModel, secondaryModel];
-  let lastErr: any = null;
-
-  for (const modelName of modelsToTry) {
-    if (!isTtsModelAvailable(modelName)) continue;
-    try {
-      const interaction = await withTimeout(
-        ai.interactions.create({
-          model: modelName,
-          input: [
-            {
-              type: 'text',
-              text: spokenHindiText,
-              annotations: [
-                {
-                  type: 'speech_metadata',
-                  style:
-                    emotionPrompt ||
-                    'Natural Indian human dubbing voice with smooth conversational flow',
-                },
-              ],
-            },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                voice: safeVoice,
-              },
-            ],
-          },
-        }),
-        25000,
-        modelName
-      );
-
-      const base64Audio = interaction.output_audio?.data;
-      if (base64Audio) {
-        return {
-          audioBase64: base64Audio,
-          mimeType: 'audio/wav',
-          provider: modelName,
-        };
-      }
-    } catch (err: any) {
-      lastErr = err;
-      const msg = String(err?.message || '');
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        markTtsModelRateLimited(modelName, msg);
-      }
-    }
-  }
-  throw lastErr || new Error('All Gemini TTS models currently unavailable or rate limited.');
-}
-
 // Stage 4: Hindi speech synthesis through the verified Hugging Face Gradio Queue API.
 app.post('/api/dubbing/tts', async (req, res) => {
   const { text, voiceName = 'hf_alpha', speed = 1.0 } = req.body || {};
@@ -1208,29 +984,6 @@ app.post('/api/dubbing/external-lipsync', async (req, res) => {
     res.status(500).json({
       error: error?.message || 'External Lip-Sync bridge request failed.',
     });
-  }
-});
-
-// Live test execution endpoint for real Gemini 3.8 Flash TTS verification
-app.get('/api/dubbing/run-test', async (_req, res) => {
-  try {
-    const testText = 'स्वागत है आपका चित्रवाणी स्टूडियो में। यह जेमिनी 3.8 फ्लैश टीटीएस का वास्तविक परीक्षण है।';
-    const ttsResult = await synthesizeWithGeminiFlashTts(testText, 'Charon', 'Natural conversational flow', true);
-    const audioBuf = Buffer.from(ttsResult.audioBase64, 'base64');
-    
-    res.json({
-      success: true,
-      model: ttsResult.provider,
-      mimeType: ttsResult.mimeType,
-      byteSize: audioBuf.length,
-      sampleRate: 24000,
-      channels: 1,
-      durationSeconds: Number((audioBuf.length / (24000 * 2)).toFixed(2)),
-      audioBase64: ttsResult.audioBase64,
-      message: 'Real Gemini 3.8 Flash TTS test audio generated successfully.',
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Test execution failed' });
   }
 });
 

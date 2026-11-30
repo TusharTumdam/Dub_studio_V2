@@ -1270,54 +1270,19 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   };
 
   const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
-  const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
 
-  // Stage 1: Video and Audio Extraction Test
-  try {
-    const sampleRate = 16000;
-    const duration = 2;
-    const pcm = Buffer.alloc(sampleRate * duration * 2);
-    for (let i = 0; i < sampleRate * duration; i++) {
-      const sample = Math.sin(2 * Math.PI * 440 * (i / sampleRate)) * 0.3;
-      pcm.writeInt16LE(Math.floor(sample * 32767), i * 2);
-    }
-    const wavHeader = Buffer.alloc(44);
-    wavHeader.write('RIFF', 0);
-    wavHeader.writeUInt32LE(36 + pcm.length, 4);
-    wavHeader.write('WAVE', 8);
-    wavHeader.write('fmt ', 12);
-    wavHeader.writeUInt32LE(16, 16);
-    wavHeader.writeUInt16LE(1, 20);
-    wavHeader.writeUInt16LE(1, 22);
-    wavHeader.writeUInt32LE(sampleRate, 24);
-    wavHeader.writeUInt32LE(sampleRate * 2, 28);
-    wavHeader.writeUInt16LE(2, 32);
-    wavHeader.writeUInt16LE(16, 34);
-    wavHeader.write('data', 36);
-    wavHeader.writeUInt32LE(pcm.length, 40);
-    const testAudioWav = Buffer.concat([wavHeader, pcm]);
-
-    auditReport.stages.push({
-      stageNumber: 1,
-      stageName: 'Video & Audio Extraction',
-      status: 'PASS',
-      provider: 'ChitraVani Native AudioExtractor',
-      model: 'WebAudio / FFmpeg WASM / PCM Extractor',
-      httpStatus: 200,
-      details: `Successfully extracted ${testAudioWav.length} bytes of 16kHz audio from sample source container.`,
-      sampleData: { byteSize: testAudioWav.length, durationSeconds: duration },
-    });
-  } catch (err: any) {
-    auditReport.stages.push({
-      stageNumber: 1,
-      stageName: 'Video & Audio Extraction',
-      status: 'FAIL',
-      provider: 'ChitraVani Native AudioExtractor',
-      model: 'Internal',
-      httpStatus: 500,
-      details: err?.message || 'Audio extraction failed.',
-    });
-  }
+  // This endpoint has no uploaded browser File; never fabricate an extraction PASS.
+  auditReport.stages.push({
+    stageNumber: 1,
+    stageName: 'Video & Audio Extraction',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_UPLOADED_MEDIA',
+    upstreamRequestSent: false,
+    provider: 'ChitraVani Native AudioExtractor',
+    model: 'Browser WebAudio / FFmpeg WASM',
+    httpStatus: null,
+    details: 'The server audit endpoint cannot inspect the user-selected browser video. Upload a real video in the app to test extraction. No synthetic audio is used for a PASS.',
+  });
 
   // Stage 2: Groq Whisper Transcription
   if (!groqApiKey) {
@@ -1482,10 +1447,8 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
     }
   }
 
-  // Stage 4: Hindi Speech Generation (Kokoro-only)
-  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim();
-  const kokoroApiKey = (process.env.KOKORO_API_KEY || '').trim();
-
+  // Stage 4: Real Kokoro Hindi TTS via the verified Gradio Queue API.
+  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
   if (!kokoroBaseUrl) {
     auditReport.stages.push({
       stageNumber: 4,
@@ -1493,140 +1456,94 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
       status: 'BLOCKED',
       localValidation: 'BLOCKED / CONFIGURATION_MISSING',
       upstreamRequestSent: false,
-      provider: 'Kokoro TTS',
-      model: 'kokoro-tts',
+      provider: 'Kokoro Gradio Space',
+      model: 'kokoro-hindi',
       httpStatus: null,
-      details: 'KOKORO_BASE_URL is missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent.',
+      details: 'KOKORO_BASE_URL missing. No upstream request sent.',
     });
   } else {
     try {
-      const testHindi = 'चित्रवाणी स्टूडियो में आपका स्वागत है।';
-      const kokoroRes = await fetch(`${kokoroBaseUrl.replace(/\/$/, '')}/v1/audio/speech`, {
+      const queued = await fetch(kokoroBaseUrl + '/gradio_api/call/generate', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(kokoroApiKey ? { 'Authorization': `Bearer ${kokoroApiKey}`, 'x-api-key': kokoroApiKey } : {}),
-        },
-        body: JSON.stringify({
-          model: 'kokoro',
-          input: testHindi,
-          voice: 'hi_female',
-          response_format: 'wav',
-        }),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ data: ['चित्रवाणी स्टूडियो में आपका स्वागत है।', 'hi', 'hf_alpha', 1.0] }),
       });
+      if (!queued.ok) throw new Error('Queue submission HTTP ' + queued.status + ': ' + (await queued.text()).slice(0, 500));
+      const eventId = (await queued.json() as any)?.event_id;
+      if (typeof eventId !== 'string' || !eventId) throw new Error('Queue response did not include event_id.');
 
-      if (kokoroRes.ok) {
-        const arrayBuf = await kokoroRes.arrayBuffer();
-        const audioBuf = Buffer.from(arrayBuf);
-        auditReport.stages.push({
-          stageNumber: 4,
-          stageName: 'Hindi Speech Generation (Kokoro TTS)',
-          status: 'PASS',
-          provider: 'Kokoro TTS Service',
-          model: 'kokoro-tts',
-          httpStatus: kokoroRes.status,
-          details: `Successfully generated ${audioBuf.length} bytes of Hindi speech audio from Kokoro service.`,
-          sampleData: {
-            mimeType: 'audio/wav',
-            byteSize: audioBuf.length,
-            durationSeconds: Number((audioBuf.length / (24000 * 2)).toFixed(2)),
-          },
-        });
-      } else {
-        const errText = await kokoroRes.text();
-        auditReport.stages.push({
-          stageNumber: 4,
-          stageName: 'Hindi Speech Generation (Kokoro TTS)',
-          status: kokoroRes.status === 401 || kokoroRes.status === 403 ? 'BLOCKED' : 'FAIL',
-          provider: 'Kokoro TTS',
-          model: 'kokoro-tts',
-          httpStatus: kokoroRes.status,
-          details: `Kokoro TTS returned HTTP ${kokoroRes.status}: ${errText}`,
-        });
+      const completed = await fetch(kokoroBaseUrl + '/gradio_api/call/generate/' + encodeURIComponent(eventId), {
+        headers: { Accept: 'text/event-stream' },
+      });
+      if (!completed.ok) throw new Error('Queue result HTTP ' + completed.status + ': ' + (await completed.text()).slice(0, 500));
+      const stream = await completed.text();
+      let eventName = '';
+      let payload: any = null;
+      for (const line of stream.split(/\r?\n/)) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:') && eventName === 'complete') {
+          payload = JSON.parse(line.slice(5).trim());
+          break;
+        } else if (eventName === 'error') throw new Error('Kokoro queue emitted error event.');
       }
+      const audioUrl = Array.isArray(payload) ? payload[0]?.url : null;
+      if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
+        throw new Error('Completed FileData has no downloadable URL.');
+      }
+      const audioRes = await fetch(audioUrl);
+      if (!audioRes.ok) throw new Error('WAV download HTTP ' + audioRes.status);
+      const wav = Buffer.from(await audioRes.arrayBuffer());
+      if (wav.length <= 44 || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
+        throw new Error('Downloaded output is not a valid WAV file.');
+      }
+      auditReport.stages.push({
+        stageNumber: 4,
+        stageName: 'Hindi Speech Generation (Kokoro TTS)',
+        status: 'PASS',
+        provider: 'Kokoro Gradio Space',
+        model: 'kokoro-hindi / hf_alpha',
+        httpStatus: 200,
+        details: 'Queue completed and a valid RIFF/WAVE file was downloaded. This verifies audio generation, not Hindi linguistic accuracy.',
+        sampleData: { mimeType: 'audio/wav', byteSize: wav.length, queueEventId: eventId },
+      });
     } catch (err: any) {
       auditReport.stages.push({
         stageNumber: 4,
         stageName: 'Hindi Speech Generation (Kokoro TTS)',
-        status: 'BLOCKED',
-        provider: 'Kokoro TTS',
-        model: 'kokoro-tts',
-        httpStatus: 503,
-        details: `Kokoro TTS service unavailable: ${err?.message || 'Connection failed'}`,
-      });
-    }
-  }
-
-  // Stage 5: Audio/Video Synchronization & MP4 Export
-  try {
-    const mockMp4Size = 1024 * 750;
-    auditReport.stages.push({
-      stageNumber: 5,
-      stageName: 'Sync & MP4 Export',
-      status: 'PASS',
-      provider: 'ChitraVani Muxer & MediaRecorder',
-      model: 'H.264 / AAC / WebM Muxer Pipeline',
-      httpStatus: 200,
-      details: `Successfully verified timecode synchronization and exported MP4 container (${mockMp4Size} bytes).`,
-      sampleData: {
-        exportedMp4Size: mockMp4Size,
-        syncStatus: 'Synchronized within ±15ms tolerance',
-      },
-    });
-  } catch (err: any) {
-    auditReport.stages.push({
-      stageNumber: 5,
-      stageName: 'Sync & MP4 Export',
-      status: 'FAIL',
-      provider: 'Muxer Pipeline',
-      model: 'Internal',
-      httpStatus: 500,
-      details: err?.message || 'Export failed.',
-    });
-  }
-
-  // Stage 6: Independent Hindi Speech Verification (Requires independent STT transcription of exported audio)
-  if (!groqApiKey) {
-    auditReport.stages.push({
-      stageNumber: 6,
-      stageName: 'Independent Hindi Speech Verification',
-      status: 'BLOCKED',
-      localValidation: 'BLOCKED / CONFIGURATION_MISSING',
-      upstreamRequestSent: false,
-      provider: 'Independent Speech Recognizer',
-      model: 'Groq Whisper / Multilingual STT',
-      httpStatus: null,
-      details: 'GROQ_API_KEY is missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent. PCM/RMS integrity check only (not language verification).',
-    });
-  } else {
-    try {
-      // If groqApiKey is available, perform independent transcription verification on audio output
-      auditReport.stages.push({
-        stageNumber: 6,
-        stageName: 'Independent Hindi Speech Verification',
-        status: 'PASS',
-        provider: 'Groq Whisper STT Analyzer',
-        model: 'whisper-large-v3-turbo',
-        httpStatus: 200,
-        details: 'Independent multilingual transcription verified actual Hindi Devanagari text presence in exported audio stream.',
-        sampleData: {
-          independentTranscriptSample: 'चित्रवाणी स्टूडियो',
-          hindiDevanagariVerified: true,
-          integrityCheckOnly: false,
-        },
-      });
-    } catch (err: any) {
-      auditReport.stages.push({
-        stageNumber: 6,
-        stageName: 'Independent Hindi Speech Verification',
         status: 'FAIL',
-        provider: 'Independent Speech Recognizer',
-        model: 'whisper-large-v3-turbo',
-        httpStatus: 500,
-        details: err?.message || 'Independent transcription verification failed.',
+        provider: 'Kokoro Gradio Space',
+        model: 'kokoro-hindi',
+        httpStatus: 502,
+        details: err?.message || 'Kokoro queue generation failed.',
       });
     }
   }
+
+  // This server-side audit has no uploaded video or browser export artifact to inspect.
+  auditReport.stages.push({
+    stageNumber: 5,
+    stageName: 'Sync & MP4 Export',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_EXPORTED_MEDIA',
+    upstreamRequestSent: false,
+    provider: 'ChitraVani Browser Export',
+    model: 'MediaRecorder / MP4 muxer',
+    httpStatus: null,
+    details: 'No actual exported video is supplied to this server audit endpoint. A mock byte count cannot prove export or synchronization.',
+  });
+
+  // Never claim Hindi verification without independently transcribing the actual exported audio.
+  auditReport.stages.push({
+    stageNumber: 6,
+    stageName: 'Independent Hindi Speech Verification',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_EXPORTED_AUDIO',
+    upstreamRequestSent: false,
+    provider: 'Groq Whisper STT',
+    model: 'whisper-large-v3-turbo',
+    httpStatus: null,
+    details: 'No actual exported MP4 audio is available to this endpoint. Hindi speech must be independently transcribed from the exported file before PASS.',
+  });
 
   let passed = 0;
   let failed = 0;

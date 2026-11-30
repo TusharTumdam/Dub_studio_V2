@@ -1122,7 +1122,6 @@ export default function App() {
             style: targetStyle,
             sourceLanguage,
             indianDialect: targetDialect,
-            geminiApiKey: providerConfig.geminiApiKey,
             segments: batch.map((s) => ({
               id: s.id,
               startTime: s.startTime,

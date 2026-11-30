@@ -1017,21 +1017,38 @@ export default function App() {
         )}s video dialogue...`
       );
 
-      const { ok, status, data } = await safeFetchJson('/api/dubbing/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: audioPayload,
-          mimeType: 'audio/wav',
-          durationSeconds: targetDur,
-          offsetSeconds: 0,
-          sourceLanguage,
-          fallbackTranscript,
-        }),
-      });
+      let result: { ok: boolean; status: number; data: any } | null = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        result = await safeFetchJson('/api/dubbing/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: audioPayload,
+            mimeType: 'audio/wav',
+            durationSeconds: targetDur,
+            offsetSeconds: 0,
+            sourceLanguage,
+            fallbackTranscript,
+          }),
+        });
+        if (result.ok) break;
+        const retryable = result.status === 429 || result.status >= 500;
+        if (!retryable || attempt === 5) break;
+        const serverDelay = Number(result.data?.retryAfterSeconds);
+        const backoffSeconds = Math.min(90, 5 * Math.pow(2, attempt));
+        const waitSeconds = Number.isFinite(serverDelay) && serverDelay > 0
+          ? Math.min(120, Math.max(serverDelay, backoffSeconds))
+          : backoffSeconds;
+        setStatusBanner(
+          `Groq rate limit/server busy (HTTP ${result.status}). Waiting ${Math.ceil(
+            waitSeconds
+          )}s before retry ${attempt + 2}/6...`
+        );
+        await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      }
 
-      if (!ok) {
-        throw new Error(data?.error || `Transcription failed with HTTP status ${status}`);
+      if (!result?.ok) {
+        throw new Error(result?.data?.error || `Transcription failed with HTTP status ${result?.status || 500}`);
       }
 
       if (Array.isArray(data?.segments)) {

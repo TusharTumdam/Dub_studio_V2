@@ -175,69 +175,265 @@ export function computeWaveformPeaks(buffer: AudioBuffer, bucketCount = 180): nu
 
 export interface OriginalVoiceProfile {
   estimatedPitchHz: number;
+  detectedGender: 'male' | 'female' | 'uncertain';
+  genderConfidence: number;
   matchedVoiceId: 'Fenrir' | 'Charon' | 'Puck' | 'Kore' | 'Zephyr';
+  matchedKokoroVoiceId: 'hf_alpha' | 'hf_beta' | 'hm_omega' | 'hm_psi';
   characterLabel: string;
   chestFreqHz: number;
   chestGainDb: number;
   presenceFreqHz: number;
 }
 
+export interface SegmentAcousticGenderAnalysis {
+  estimatedPitchHz: number;
+  gender: 'male' | 'female' | 'uncertain';
+  confidence: number;
+  reason: string;
+}
+
 /**
- * Analyzes the original video's audio buffer (up to first 20s) to estimate the speaker's fundamental pitch (F0 in Hz),
- * vocal register, and formant warmth so the dubbed Hindi voice locks onto the closest matching character
- * in < 2ms without blocking the UI thread.
+ * Estimates fundamental frequency (F0 in Hz) and periodicity confidence on a slice of mono PCM float samples
+ * using normalized autocorrelation with first-peak selection to prevent 2*T0 subharmonic octave-halving errors
+ * on female voices (165–300 Hz).
  */
-export function analyzeOriginalVoiceProfile(buffer: AudioBuffer): OriginalVoiceProfile {
-  const data = buffer.getChannelData(0);
-  const sr = buffer.sampleRate;
-  const maxScanLen = Math.min(data.length, sr * 20);
-  const frameSize = Math.floor(sr * 0.04); // 40ms analysis window
-  const minLag = Math.floor(sr / 280); // 280 Hz max F0
-  const maxLag = Math.floor(sr / 85); // 85 Hz min F0
+export function estimateSegmentF0FromSamples(
+  data: Float32Array,
+  sr: number,
+  startSec: number,
+  endSec: number
+): { medianPitchHz: number; medianConfidence: number; voicedFrames: number } {
+  const startIdx = Math.max(0, Math.floor(startSec * sr));
+  const endIdx = Math.min(data.length, Math.ceil(endSec * sr));
+  const frameSize = Math.max(128, Math.floor(sr * 0.036)); // 36ms analysis frame
+  const minLag = Math.max(2, Math.floor(sr / 310)); // 310 Hz max F0
+  const maxLag = Math.max(minLag + 4, Math.floor(sr / 75)); // 75 Hz min F0
 
-  const pitchEstimates: number[] = [];
-  const step = Math.max(frameSize, Math.floor(maxScanLen / 32));
+  const sliceLen = endIdx - startIdx;
+  if (sliceLen <= frameSize + maxLag) {
+    return { medianPitchHz: 0, medianConfidence: 0, voicedFrames: 0 };
+  }
 
-  for (let start = 0; start + frameSize < maxScanLen; start += step) {
-    let rms = 0;
-    for (let i = 0; i < frameSize; i += 2) {
+  const maxWindows = 44;
+  const step = Math.max(Math.floor(frameSize * 0.6), Math.floor(sliceLen / maxWindows));
+  const f0Values: number[] = [];
+  const confValues: number[] = [];
+
+  for (let start = startIdx; start + frameSize + maxLag < endIdx; start += step) {
+    let e0 = 0;
+    for (let i = 0; i < frameSize; i++) {
       const v = data[start + i];
-      rms += v * v;
+      e0 += v * v;
     }
-    rms = Math.sqrt(rms / (frameSize / 2));
-    if (rms < 0.015) continue; // Skip silent windows
+    const rms = Math.sqrt(e0 / frameSize);
+    if (rms < 0.012) continue; // Skip silence / background hiss
 
-    let bestLag = 0;
-    let bestCorr = -1;
-    for (let lag = minLag; lag <= maxLag && start + lag + frameSize < maxScanLen; lag += 3) {
-      let corr = 0;
-      for (let i = 0; i < frameSize; i += 3) {
-        corr += data[start + i] * data[start + i + lag];
+    const corrs = new Float32Array(maxLag + 1);
+    let globalMaxCorr = -1;
+
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let sum = 0;
+      let eLag = 0;
+      for (let i = 0; i < frameSize; i += 2) {
+        const a = data[start + i];
+        const b = data[start + i + lag];
+        sum += a * b;
+        eLag += b * b;
       }
-      if (corr > bestCorr) {
-        bestCorr = corr;
-        bestLag = lag;
+      const denom = Math.sqrt((e0 * 0.5) * eLag);
+      const normCorr = denom > 1e-8 ? sum / denom : 0;
+      corrs[lag] = normCorr;
+      if (normCorr > globalMaxCorr) {
+        globalMaxCorr = normCorr;
       }
     }
-    if (bestLag > 0) {
-      const f0 = sr / bestLag;
-      if (f0 >= 85 && f0 <= 280) {
-        pitchEstimates.push(f0);
+
+    if (globalMaxCorr < 0.28) continue;
+
+    // First-peak selection: pick the shortest lag (highest frequency F0) that is a local peak >= 80% of globalMaxCorr.
+    // This eliminates octave-halving where a 215 Hz female voice also peaks at 107.5 Hz (2 * T0).
+    const threshold = Math.max(0.28, globalMaxCorr * 0.8);
+    let chosenLag = 0;
+    let chosenCorr = 0;
+
+    for (let lag = minLag + 1; lag < maxLag; lag++) {
+      const c = corrs[lag];
+      if (c >= threshold && c >= corrs[lag - 1] && c >= corrs[lag + 1]) {
+        chosenLag = lag;
+        chosenCorr = c;
+        break;
+      }
+    }
+
+    if (chosenLag === 0) {
+      for (let lag = minLag; lag <= maxLag; lag++) {
+        if (corrs[lag] === globalMaxCorr) {
+          chosenLag = lag;
+          chosenCorr = globalMaxCorr;
+          break;
+        }
+      }
+    }
+
+    if (chosenLag > 0) {
+      const f0 = sr / chosenLag;
+      if (f0 >= 75 && f0 <= 310) {
+        f0Values.push(f0);
+        confValues.push(chosenCorr);
       }
     }
   }
 
-  pitchEstimates.sort((a, b) => a - b);
-  const medianPitch =
-    pitchEstimates.length > 0
-      ? Math.round(pitchEstimates[Math.floor(pitchEstimates.length / 2)])
-      : 134;
+  if (f0Values.length === 0) {
+    return { medianPitchHz: 0, medianConfidence: 0, voicedFrames: 0 };
+  }
 
-  if (medianPitch < 115) {
+  f0Values.sort((a, b) => a - b);
+  confValues.sort((a, b) => a - b);
+  const mid = Math.floor(f0Values.length / 2);
+  return {
+    medianPitchHz: Math.round(f0Values[mid]),
+    medianConfidence: Number(confValues[mid].toFixed(2)),
+    voicedFrames: f0Values.length,
+  };
+}
+
+/**
+ * Analyzes an individual timecoded segment [startTime, endTime] from an AudioBuffer combined with speaker/dialogue cues.
+ * Never silently defaults to 'male' when gender is ambiguous or uncertain.
+ */
+export function analyzeSegmentVoiceProfile(
+  buffer: AudioBuffer | null,
+  startTime: number,
+  endTime: number,
+  speakerName = '',
+  text = ''
+): SegmentAcousticGenderAnalysis {
+  const lexicalGender = inferCharacterGender(speakerName, text);
+
+  if (!buffer) {
+    if (lexicalGender !== 'uncertain') {
+      return {
+        estimatedPitchHz: lexicalGender === 'female' ? 210 : 125,
+        gender: lexicalGender,
+        confidence: 0.75,
+        reason: `Inferred ${lexicalGender} from speaker/dialogue cues (${speakerName || 'text'})`,
+      };
+    }
+    return {
+      estimatedPitchHz: 0,
+      gender: 'uncertain',
+      confidence: 0,
+      reason: 'No audio buffer available and no explicit gender cues in speaker name or dialogue.',
+    };
+  }
+
+  const data = buffer.getChannelData(0);
+  const { medianPitchHz, medianConfidence, voicedFrames } = estimateSegmentF0FromSamples(
+    data,
+    buffer.sampleRate,
+    startTime,
+    Math.max(startTime + 0.4, endTime)
+  );
+
+  // Explicit lexical cue overrides only when acoustic confidence is weak, or confirms acoustic pitch
+  if (voicedFrames >= 2 && medianConfidence >= 0.32 && medianPitchHz > 0) {
+    if (medianPitchHz >= 165) {
+      return {
+        estimatedPitchHz: medianPitchHz,
+        gender: 'female',
+        confidence: medianConfidence,
+        reason: `Acoustic female vocal fundamental F0 ~${medianPitchHz} Hz (confidence ${Math.round(
+          medianConfidence * 100
+        )}%)`,
+      };
+    }
+    if (medianPitchHz <= 148) {
+      return {
+        estimatedPitchHz: medianPitchHz,
+        gender: 'male',
+        confidence: medianConfidence,
+        reason: `Acoustic male vocal fundamental F0 ~${medianPitchHz} Hz (confidence ${Math.round(
+          medianConfidence * 100
+        )}%)`,
+      };
+    }
+    // Ambiguous overlap zone (149–164 Hz): check lexical cues, otherwise report uncertain
+    if (lexicalGender !== 'uncertain') {
+      return {
+        estimatedPitchHz: medianPitchHz,
+        gender: lexicalGender,
+        confidence: medianConfidence,
+        reason: `Borderline F0 (~${medianPitchHz} Hz) disambiguated as ${lexicalGender} by speaker/text cue`,
+      };
+    }
+    return {
+      estimatedPitchHz: medianPitchHz,
+      gender: 'uncertain',
+      confidence: medianConfidence,
+      reason: `Ambiguous vocal pitch F0 ~${medianPitchHz} Hz (overlap range 149–164 Hz) without explicit gender cue`,
+    };
+  }
+
+  if (lexicalGender !== 'uncertain') {
+    return {
+      estimatedPitchHz: medianPitchHz || (lexicalGender === 'female' ? 210 : 125),
+      gender: lexicalGender,
+      confidence: 0.7,
+      reason: `Low acoustic periodicity; resolved as ${lexicalGender} from speaker/dialogue cues`,
+    };
+  }
+
+  return {
+    estimatedPitchHz: medianPitchHz,
+    gender: 'uncertain',
+    confidence: medianConfidence,
+    reason: 'Insufficient voiced harmonic frames and no explicit gender cue in transcript.',
+  };
+}
+
+/**
+ * Analyzes the original video's audio buffer (up to first 25s) to estimate the primary speaker's fundamental pitch (F0 in Hz),
+ * vocal register, and formant warmth without octave-halving errors.
+ */
+export function analyzeOriginalVoiceProfile(buffer: AudioBuffer): OriginalVoiceProfile {
+  const data = buffer.getChannelData(0);
+  const sr = buffer.sampleRate;
+  const scanDur = Math.min(buffer.duration, 25);
+  const { medianPitchHz, medianConfidence, voicedFrames } = estimateSegmentF0FromSamples(
+    data,
+    sr,
+    0,
+    scanDur
+  );
+
+  const medianPitch = voicedFrames > 0 && medianPitchHz > 0 ? medianPitchHz : 0;
+
+  if (medianPitch === 0 || (medianPitch > 148 && medianPitch < 165)) {
+    return {
+      estimatedPitchHz: medianPitch || 156,
+      detectedGender: 'uncertain',
+      genderConfidence: medianConfidence,
+      matchedVoiceId: 'Kore',
+      matchedKokoroVoiceId: 'hf_alpha',
+      characterLabel:
+        medianPitch > 0
+          ? `Uncertain Vocal Register (~${medianPitch} Hz overlap) · Per-Segment Gender Detection Active`
+          : `Uncertain Vocal Register · Per-Segment Gender Detection Active`,
+      chestFreqHz: 210,
+      chestGainDb: 2.5,
+      presenceFreqHz: 3400,
+    };
+  }
+
+  if (medianPitch < 120) {
     return {
       estimatedPitchHz: medianPitch,
+      detectedGender: 'male',
+      genderConfidence: medianConfidence,
       matchedVoiceId: 'Fenrir',
-      characterLabel: `Deep Male Baritone (~${medianPitch} Hz) · Locked: Fenrir (Kabir)`,
+      matchedKokoroVoiceId: 'hm_psi',
+      characterLabel: `Deep Male Baritone (~${medianPitch} Hz) · Voice: Fenrir (hm_psi)`,
       chestFreqHz: 160,
       chestGainDb: 3.6,
       presenceFreqHz: 2950,
@@ -246,28 +442,24 @@ export function analyzeOriginalVoiceProfile(buffer: AudioBuffer): OriginalVoiceP
   if (medianPitch <= 148) {
     return {
       estimatedPitchHz: medianPitch,
+      detectedGender: 'male',
+      genderConfidence: medianConfidence,
       matchedVoiceId: 'Charon',
-      characterLabel: `Warm Male Creator (~${medianPitch} Hz) · Locked: Charon (Aarav)`,
+      matchedKokoroVoiceId: 'hm_omega',
+      characterLabel: `Warm Male Lead (~${medianPitch} Hz) · Voice: Charon (hm_omega)`,
       chestFreqHz: 180,
       chestGainDb: 3.2,
       presenceFreqHz: 3150,
     };
   }
-  if (medianPitch <= 178) {
+  if (medianPitch <= 225) {
     return {
       estimatedPitchHz: medianPitch,
-      matchedVoiceId: 'Puck',
-      characterLabel: `Energetic Male Creator (~${medianPitch} Hz) · Locked: Puck (Vihaan)`,
-      chestFreqHz: 195,
-      chestGainDb: 2.8,
-      presenceFreqHz: 3300,
-    };
-  }
-  if (medianPitch <= 215) {
-    return {
-      estimatedPitchHz: medianPitch,
+      detectedGender: 'female',
+      genderConfidence: medianConfidence,
       matchedVoiceId: 'Kore',
-      characterLabel: `Expressive Female Lead (~${medianPitch} Hz) · Locked: Kore (Ananya)`,
+      matchedKokoroVoiceId: 'hf_alpha',
+      characterLabel: `Expressive Female Lead (~${medianPitch} Hz) · Voice: Kore (hf_alpha)`,
       chestFreqHz: 225,
       chestGainDb: 2.5,
       presenceFreqHz: 3500,
@@ -275,8 +467,11 @@ export function analyzeOriginalVoiceProfile(buffer: AudioBuffer): OriginalVoiceP
   }
   return {
     estimatedPitchHz: medianPitch,
+    detectedGender: 'female',
+    genderConfidence: medianConfidence,
     matchedVoiceId: 'Zephyr',
-    characterLabel: `Bright Narrator (~${medianPitch} Hz) · Locked: Zephyr (Meera)`,
+    matchedKokoroVoiceId: 'hf_beta',
+    characterLabel: `Bright Female Storyteller (~${medianPitch} Hz) · Voice: Zephyr (hf_beta)`,
     chestFreqHz: 240,
     chestGainDb: 2.2,
     presenceFreqHz: 3600,
@@ -478,14 +673,18 @@ export function trimAudioBufferSilence(
   for (let c = 0; c < numChannels; c++) {
     const src = buffer.getChannelData(c);
     const dst = trimmed.getChannelData(c);
+    let prevSample = 0;
     for (let i = 0; i < trimmedLength; i++) {
-      let sample = src[startSample + i] * normGain;
+      const raw = src[startSample + i] * normGain;
+      // Subtle high-frequency sibilance smoothing + warm analog saturation for realistic human vocal body
+      const smoothed = raw * 0.88 + prevSample * 0.12;
+      prevSample = raw;
+      let sample = Math.tanh(smoothed * 1.08) * 0.92;
       if (i < fadeSamples && fadeSamples > 0) {
         sample *= i / fadeSamples;
       } else if (i > trimmedLength - fadeSamples && fadeSamples > 0) {
         sample *= (trimmedLength - i) / fadeSamples;
       }
-      // Clean studio peak ceiling without harmonic distortion so vocal timbre stays 100% pure
       dst[i] = Math.max(-0.96, Math.min(0.96, sample));
     }
   }
@@ -515,6 +714,252 @@ export async function decodeBase64Audio(base64Data: string): Promise<AudioBuffer
 }
 
 /**
+ * Genuine WSOLA (Waveform Similarity Overlap-Add) Pitch-Preserving Time-Domain Audio Stretcher.
+ * Unlike AudioBufferSourceNode.playbackRate (which resamples and shifts vocal pitch/formants),
+ * WSOLA adjusts the duration of a speech AudioBuffer while keeping the speaker's fundamental
+ * pitch (F0 in Hz) and vocal formants 100% unchanged.
+ *
+ * @param buffer Input speech AudioBuffer
+ * @param tempoRatio ratio = rawDuration / targetDuration (> 1.0 speeds up to fit a shorter window; < 1.0 slows down)
+ */
+export function timeStretchAudioBufferPitchPreserved(
+  buffer: AudioBuffer,
+  tempoRatio: number
+): AudioBuffer {
+  if (!Number.isFinite(tempoRatio) || Math.abs(tempoRatio - 1.0) <= 0.025) {
+    return buffer;
+  }
+
+  // Clamp tempo ratio to natural human speech intelligibility limits (0.78x to 1.65x)
+  const clampedRatio = Math.max(0.78, Math.min(1.65, tempoRatio));
+  const sr = buffer.sampleRate;
+  const numChannels = buffer.numberOfChannels;
+  const inLen = buffer.length;
+  const outLen = Math.max(128, Math.round(inLen / clampedRatio));
+
+  if (inLen < Math.floor(sr * 0.08) || Math.abs(outLen - inLen) < Math.floor(sr * 0.015)) {
+    return buffer;
+  }
+
+  const ctx = getAudioContext();
+  const outBuffer = ctx.createBuffer(numChannels, outLen, sr);
+
+  // 32ms Hann analysis/synthesis window, 16ms synthesis hop (50% COLA overlap), ±10ms pitch-period correlation search
+  const winSize = Math.max(128, Math.floor(sr * 0.032) & ~1);
+  const hopOut = winSize >> 1;
+  const searchRadius = Math.max(16, Math.floor(sr * 0.010));
+
+  const hann = new Float32Array(winSize);
+  for (let i = 0; i < winSize; i++) {
+    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (winSize - 1)));
+  }
+
+  const ch0In = buffer.getChannelData(0);
+  const outChannels: Float32Array[] = [];
+  const inChannels: Float32Array[] = [];
+  for (let c = 0; c < numChannels; c++) {
+    inChannels.push(buffer.getChannelData(c));
+    outChannels.push(outBuffer.getChannelData(c));
+  }
+  const weightSum = new Float32Array(outLen);
+
+  let prevBestInPos = 0;
+  let outPos = 0;
+  let frameIdx = 0;
+
+  while (outPos < outLen) {
+    const nominalInPos = Math.round(outPos * clampedRatio);
+    let bestInPos = Math.max(0, Math.min( Math.max(0, inLen - winSize), nominalInPos));
+
+    // Align phase with the natural continuation of the previous frame (prevBestInPos + hopOut)
+    if (frameIdx > 0 && prevBestInPos + hopOut + winSize < inLen) {
+      const refPos = prevBestInPos + hopOut;
+      const minCand = Math.max(0, nominalInPos - searchRadius);
+      const maxCand = Math.min(Math.max(0, inLen - winSize), nominalInPos + searchRadius);
+
+      let bestCorr = -Infinity;
+      for (let cand = minCand; cand <= maxCand; cand += 2) {
+        let dot = 0;
+        let normCand = 0;
+        // Compare the first half-window overlap region
+        for (let k = 0; k < hopOut; k += 2) {
+          const refVal = ch0In[refPos + k];
+          const candVal = ch0In[cand + k];
+          dot += refVal * candVal;
+          normCand += candVal * candVal;
+        }
+        const score = normCand > 1e-7 ? dot / Math.sqrt(normCand) : dot;
+        if (score > bestCorr) {
+          bestCorr = score;
+          bestInPos = cand;
+        }
+      }
+    }
+
+    const copyCount = Math.min(winSize, outLen - outPos, inLen - bestInPos);
+    for (let c = 0; c < numChannels; c++) {
+      const src = inChannels[c];
+      const dst = outChannels[c];
+      for (let i = 0; i < copyCount; i++) {
+        dst[outPos + i] += src[bestInPos + i] * hann[i];
+      }
+    }
+    for (let i = 0; i < copyCount; i++) {
+      weightSum[outPos + i] += hann[i];
+    }
+
+    prevBestInPos = bestInPos;
+    outPos += hopOut;
+    frameIdx++;
+  }
+
+  for (let c = 0; c < numChannels; c++) {
+    const dst = outChannels[c];
+    for (let i = 0; i < outLen; i++) {
+      const w = weightSum[i];
+      if (w > 1e-4) {
+        dst[i] = Math.max(-0.97, Math.min(0.97, dst[i] / w));
+      }
+    }
+  }
+
+  return outBuffer;
+}
+
+export interface SegmentTimingFitResult {
+  fittedBuffer: AudioBuffer;
+  originalDuration: number;
+  rawAudioDuration: number;
+  fittedAudioDuration: number;
+  timeStretchRatio: number;
+  timingFitStatus: 'exact_fit' | 'time_stretched' | 'overflow_warn';
+  timingFitMessage: string;
+}
+
+/**
+ * Fits a synthesized Hindi TTS AudioBuffer into its original dialogue window [startTime, endTime]
+ * while respecting the next segment's startTime to prevent overlapping dialogue unless original segments overlap.
+ */
+export function fitSegmentAudioToDialogueWindow(
+  rawBuffer: AudioBuffer,
+  seg: DubbingSegment,
+  nextSeg: DubbingSegment | undefined,
+  autoTimeStretch = true
+): SegmentTimingFitResult {
+  const rawDur = Number(rawBuffer.duration.toFixed(2));
+  const origStart = typeof seg.originalStartTime === 'number' ? seg.originalStartTime : seg.startTime;
+  const origEnd = typeof seg.originalEndTime === 'number' ? seg.originalEndTime : seg.endTime;
+  const origWindow = Math.max(0.35, Number((origEnd - origStart).toFixed(2)));
+
+  // Determine if original speakers overlapped
+  const nextStart = nextSeg
+    ? typeof nextSeg.originalStartTime === 'number'
+      ? nextSeg.originalStartTime
+      : nextSeg.startTime
+    : undefined;
+  const originalsOverlapped = typeof nextStart === 'number' && origEnd > nextStart + 0.02;
+
+  // Hard ceiling before the next non-overlapping dialogue segment starts (preserving at least 40ms silence gap)
+  const hardCeilingWindow =
+    typeof nextStart === 'number' && !originalsOverlapped
+      ? Math.max(0.35, Number((nextStart - origStart - 0.04).toFixed(2)))
+      : origWindow + 0.35;
+
+  const targetWindow = Math.min(origWindow, hardCeilingWindow);
+
+  // Case 1: Fits naturally inside the original dialogue window (and is at least 68% of the window)
+  if (rawDur <= targetWindow + 0.05 && rawDur >= origWindow * 0.68) {
+    return {
+      fittedBuffer: rawBuffer,
+      originalDuration: origWindow,
+      rawAudioDuration: rawDur,
+      fittedAudioDuration: rawDur,
+      timeStretchRatio: 1.0,
+      timingFitStatus: 'exact_fit',
+      timingFitMessage: `Fits original ${origWindow.toFixed(2)}s window naturally (${rawDur.toFixed(2)}s, 1.00x pitch-locked).`,
+    };
+  }
+
+  if (!autoTimeStretch && rawDur <= hardCeilingWindow) {
+    return {
+      fittedBuffer: rawBuffer,
+      originalDuration: origWindow,
+      rawAudioDuration: rawDur,
+      fittedAudioDuration: rawDur,
+      timeStretchRatio: 1.0,
+      timingFitStatus: 'exact_fit',
+      timingFitMessage: `Natural duration ${rawDur.toFixed(2)}s within available slot (${hardCeilingWindow.toFixed(2)}s).`,
+    };
+  }
+
+  // Case 2: Raw Hindi TTS is longer than targetWindow (or much shorter < 68% of window) -> apply pitch-preserving WSOLA stretch
+  const MAX_NATURAL_STRETCH = 1.55;
+  const MIN_NATURAL_STRETCH = 0.84;
+
+  let desiredRatio = 1.0;
+  if (rawDur > targetWindow + 0.04) {
+    desiredRatio = rawDur / targetWindow;
+  } else if (rawDur < origWindow * 0.68) {
+    // Slightly expand rapid short delivery toward 78% of original mouth movement window
+    desiredRatio = Math.max(MIN_NATURAL_STRETCH, rawDur / (origWindow * 0.78));
+  }
+
+  const appliedRatio = Number(
+    Math.max(MIN_NATURAL_STRETCH, Math.min(MAX_NATURAL_STRETCH, desiredRatio)).toFixed(2)
+  );
+  const stretchedBuf = timeStretchAudioBufferPitchPreserved(rawBuffer, appliedRatio);
+  const fittedDur = Number(stretchedBuf.duration.toFixed(2));
+
+  // Check if even at maximum intelligible WSOLA compression (1.55x), the segment still exceeds its window
+  if (fittedDur > hardCeilingWindow + 0.08) {
+    // Truncate/fade-out at hardCeilingWindow if needed so it NEVER overlaps the next non-overlapping speaker
+    let finalBuf = stretchedBuf;
+    if (typeof nextStart === 'number' && !originalsOverlapped && fittedDur > hardCeilingWindow) {
+      const ctx = getAudioContext();
+      const maxFrames = Math.max(128, Math.min(stretchedBuf.length, Math.floor(hardCeilingWindow * stretchedBuf.sampleRate)));
+      const capped = ctx.createBuffer(stretchedBuf.numberOfChannels, maxFrames, stretchedBuf.sampleRate);
+      const fadeFrames = Math.min(Math.floor(0.035 * stretchedBuf.sampleRate), Math.floor(maxFrames / 4));
+      for (let c = 0; c < stretchedBuf.numberOfChannels; c++) {
+        const src = stretchedBuf.getChannelData(c);
+        const dst = capped.getChannelData(c);
+        for (let i = 0; i < maxFrames; i++) {
+          let val = src[i];
+          if (i >= maxFrames - fadeFrames && fadeFrames > 0) {
+            val *= (maxFrames - i) / fadeFrames;
+          }
+          dst[i] = val;
+        }
+      }
+      finalBuf = capped;
+    }
+
+    const finalCappedDur = Number(finalBuf.duration.toFixed(2));
+    return {
+      fittedBuffer: finalBuf,
+      originalDuration: origWindow,
+      rawAudioDuration: rawDur,
+      fittedAudioDuration: finalCappedDur,
+      timeStretchRatio: appliedRatio,
+      timingFitStatus: 'overflow_warn',
+      timingFitMessage: `Raw Hindi TTS (${rawDur.toFixed(2)}s) exceeded original ${origWindow.toFixed(2)}s window; compressed ${appliedRatio.toFixed(2)}x with pitch preserved to ${finalCappedDur.toFixed(2)}s (capped to prevent overlap).`,
+    };
+  }
+
+  return {
+    fittedBuffer: stretchedBuf,
+    originalDuration: origWindow,
+    rawAudioDuration: rawDur,
+    fittedAudioDuration: fittedDur,
+    timeStretchRatio: appliedRatio,
+    timingFitStatus: Math.abs(appliedRatio - 1.0) > 0.03 ? 'time_stretched' : 'exact_fit',
+    timingFitMessage:
+      Math.abs(appliedRatio - 1.0) > 0.03
+        ? `Pitch-preserved WSOLA stretch ${appliedRatio.toFixed(2)}x (${rawDur.toFixed(2)}s → ${fittedDur.toFixed(2)}s for ${origWindow.toFixed(2)}s window).`
+        : `Fits original ${origWindow.toFixed(2)}s window (${fittedDur.toFixed(2)}s).`,
+  };
+}
+
+/**
  * Renders the complete Mixed Master AudioBuffer (Suppressed Original Track + Time-Aligned Hindi TTS Segments)
  * using OfflineAudioContext so the user can both play it with zero drift AND download the master .wav stem.
  */
@@ -526,7 +971,8 @@ export async function renderMixedMasterBuffer(
   const sampleRate = 24000;
   const sortedSegs = [...segments].sort((a, b) => a.startTime - b.startTime);
 
-  // Pre-decode all synthesized Hindi segment WAVs so we know exact durations and prevent any overlap or awkward pauses
+  // Pre-decode all synthesized Hindi segment WAVs, fit each strictly into its original dialogue window
+  // via WSOLA pitch-preserving time-stretch, and anchor every segment at its exact original startTime!
   const decodedSegments: Array<{
     seg: DubbingSegment;
     buffer: AudioBuffer;
@@ -535,39 +981,38 @@ export async function renderMixedMasterBuffer(
     playDuration: number;
   }> = [];
 
-  let timelineCursor = 0;
-  for (const seg of sortedSegs) {
+  for (let i = 0; i < sortedSegs.length; i++) {
+    const seg = sortedSegs[i];
     if (!seg.generatedWavBase64) continue;
     try {
-      const segAudioBuf = await decodeBase64Audio(seg.generatedWavBase64);
-      const naturalDuration = segAudioBuf.duration;
+      const rawSegAudioBuf = await decodeBase64Audio(seg.generatedWavBase64);
+      const nextSeg = i + 1 < sortedSegs.length ? sortedSegs[i + 1] : undefined;
+      const fitResult = fitSegmentAudioToDialogueWindow(
+        rawSegAudioBuf,
+        seg,
+        nextSeg,
+        mixConfig.autoTimeStretchLipSync !== false
+      );
 
-      // STRICT PITCH LOCK: Keep playbackRate at 1.00 across all segments!
-      // Web Audio AudioBufferSourceNode.playbackRate shifts vocal formants/pitch if varied even by 4-5%.
-      const rate = 1.0;
-
-      const effectiveDuration = naturalDuration / rate;
-      // Lock each Hindi voiceover dialogue cue to its exact timestamp in the original video
-      const playStart = Math.max(seg.startTime, timelineCursor);
-      timelineCursor = playStart + effectiveDuration;
+      // Anchor EVERY Hindi segment at its exact original dialogue startTime (zero cumulative drift!)
+      const exactStartTime =
+        typeof seg.originalStartTime === 'number' ? seg.originalStartTime : seg.startTime;
+      const playStart = Math.max(0, exactStartTime);
 
       decodedSegments.push({
         seg,
-        buffer: segAudioBuf,
-        rate,
+        buffer: fitResult.fittedBuffer,
+        rate: 1.0, // Pitch is already 100% preserved inside fitResult.fittedBuffer via WSOLA
         playStart,
-        playDuration: effectiveDuration,
+        playDuration: fitResult.fittedAudioDuration,
       });
     } catch {
       // Skip malformed segment buffer
     }
   }
 
-  const maxSegEnd = Math.max(timelineCursor + 0.2, ...segments.map((s) => s.endTime + 0.3));
-  const totalDuration = Math.min(
-    Math.max(originalBuffer.duration, maxSegEnd),
-    Math.max(180, maxSegEnd + 10)
-  );
+  // Preserve exact original video/audio duration so exported audio starts at 0.00s and matches original video length
+  const totalDuration = Math.max(0.5, originalBuffer.duration);
   const totalFrames = Math.ceil(totalDuration * sampleRate);
 
   const offlineCtx = new OfflineAudioContext(2, totalFrames, sampleRate);
@@ -964,70 +1409,56 @@ export async function readSubtitleFileAsText(file: File): Promise<string> {
 }
 
 /**
- * Automatically infers character gender ('male' | 'female') from speaker name, pronouns, and dialogue clues
+ * Infers character gender ('male' | 'female' | 'uncertain') from speaker name, pronouns, and dialogue clues.
+ * Never silently defaults to 'male' when no gender markers are present.
  */
-export function inferCharacterGender(speakerName: string, text = ''): 'male' | 'female' {
-  const s = speakerName.toLowerCase().trim();
-  const t = text.toLowerCase();
+export function inferCharacterGender(speakerName: string, text = ''): 'male' | 'female' | 'uncertain' {
+  const s = (speakerName || '').toLowerCase().trim();
+  const t = (text || '').toLowerCase();
 
-  // Explicit female markers
+  // Explicit female markers in speaker label
   if (
-    s.includes('female') ||
-    s.includes('woman') ||
-    s.includes('women') ||
-    s.includes('girl') ||
-    s.includes('lady') ||
-    s.includes('mother') ||
-    s.includes('sister') ||
-    s.includes('wife') ||
-    s.includes('daughter') ||
-    s.includes('queen') ||
-    s.includes('princess') ||
-    s.includes('aunt') ||
-    s.includes('grandma') ||
-    s.includes('grandmother') ||
-    s.includes('actress') ||
-    s.includes('heroine') ||
-    s.includes('mrs') ||
-    s.includes('ms.') ||
-    s.includes('miss') ||
-    /\b(tina|sarah|margaret|mary|emma|anna|stacy|joanne|linda|claire|jessica|priya|ananya|neha|pooja|kavita|meera|arya|rachel|monica|phoebe|grace|clara|lucy|jane|kate|rose|elizabeth|cathy|helen|elena|maya|divya|shruti|simran|isha|kiara|nisha|asha|radha|sita|rani|diya|tara|zoya|sana|alia|deepika|kareena|katrina|natasha|wanda|pepper|lois|diana|selina|lara|ellie|chloe|amy|beth)\b/.test(s)
+    /\b(female|woman|women|girl|lady|mother|mom|mama|sister|wife|daughter|queen|princess|aunt|grandma|grandmother|actress|heroine|mrs|ms|miss|madam|ma'am|she|her)\b/.test(
+      s
+    ) ||
+    /\b(tina|sarah|margaret|mary|emma|anna|stacy|joanne|linda|claire|jessica|priya|ananya|neha|pooja|kavita|meera|arya|rachel|monica|phoebe|grace|clara|lucy|jane|kate|rose|elizabeth|cathy|helen|elena|maya|divya|shruti|simran|isha|kiara|nisha|asha|radha|sita|rani|diya|tara|zoya|sana|alia|deepika|kareena|katrina|natasha|wanda|pepper|lois|diana|selina|lara|ellie|chloe|amy|beth|ji-yoon|jiyoon|sakura|yuki|HANA|hana|sofia|carmen|isabella)\b/i.test(
+      s
+    )
   ) {
     return 'female';
   }
 
-  // Explicit male markers
+  // Explicit male markers in speaker label
   if (
-    s.includes('male') ||
-    s.includes('man') ||
-    s.includes('men') ||
-    s.includes('boy') ||
-    s.includes('guy') ||
-    s.includes('father') ||
-    s.includes('brother') ||
-    s.includes('husband') ||
-    s.includes('son') ||
-    s.includes('king') ||
-    s.includes('prince') ||
-    s.includes('uncle') ||
-    s.includes('grandpa') ||
-    s.includes('grandfather') ||
-    s.includes('mr.') ||
-    s.includes('sir') ||
-    /\b(dwight|armand|mitch|tyson|goodie|sylvester|stallone|john|peter|david|michael|kabir|rohan|vikram|aarav|jack|tom|bruce|james|robert|paul|walter|jesse|hank|tony|steve|arthur|charles|vance|miller|ray|marco|jin|min-jun|carlos|mateo|kenji|haruto)\b/.test(s)
+    /\b(male|man|men|boy|guy|father|dad|papa|brother|husband|son|king|prince|uncle|grandpa|grandfather|actor|hero|mr|sir|lord|he|him)\b/.test(
+      s
+    ) ||
+    /\b(dwight|armand|mitch|tyson|goodie|sylvester|stallone|john|peter|david|michael|kabir|rohan|vikram|aarav|jack|tom|bruce|james|robert|paul|walter|jesse|hank|tony|steve|arthur|charles|vance|miller|ray|marco|jin|min-jun|carlos|mateo|kenji|haruto|profesor)\b/i.test(
+      s
+    )
   ) {
     return 'male';
   }
 
-  // Text clues in dialogue
-  if (/\b(i am a (woman|girl|lady|mother|wife|sister|daughter|queen)|i'm a (woman|girl|lady|mother|wife))\b/.test(t)) {
+  // Text clues in dialogue (English + Hindi feminine/masculine first-person verb endings)
+  if (
+    /\b(i am a (woman|girl|lady|mother|wife|sister|daughter|queen|actress|heroine)|i'm a (woman|girl|lady|mother|wife|sister|daughter)|as a (woman|mother|girl|wife)|my husband)\b/.test(
+      t
+    ) ||
+    /(करूँगी|जाऊँगी|आऊँगी|लड़ूँगी|हटूँगी|कहती हूँ|करती हूँ|रही हूँ)/.test(text)
+  ) {
     return 'female';
   }
-  if (/\b(i am a (man|guy|boy|father|husband|brother|son|king)|i'm a (man|guy|boy|father|husband))\b/.test(t)) {
+  if (
+    /\b(i am a (man|guy|boy|father|husband|brother|son|king)|i'm a (man|guy|boy|father|husband|brother|son)|as a (man|father|husband|brother)|my wife)\b/.test(
+      t
+    ) ||
+    /(करूँगा|जाऊँगा|आऊँगा|लड़ूँगा|हटूँगा|कहता हूँ|करता हूँ|रहा हूँ)/.test(text)
+  ) {
     return 'male';
   }
 
-  return 'male'; // default
+  return 'uncertain';
 }
 
 export function parseSrtToDubbingSegments(
@@ -1069,7 +1500,7 @@ export function parseSrtToDubbingSegments(
 
   // Character-locked voice map and gender map: ensures each character has their assigned voice permanently locked throughout the entire movie!
   const speakerVoiceMap = new Map<string, 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr'>();
-  const speakerGenderMap = new Map<string, 'male' | 'female'>();
+  const speakerGenderMap = new Map<string, 'male' | 'female' | 'uncertain'>();
 
   // Distinct male and female voice pools so a male character NEVER gets a female voice, and female character NEVER gets a male voice!
   const maleVoicePool: Array<'Charon' | 'Fenrir' | 'Puck'> = ['Charon', 'Fenrir', 'Puck'];
@@ -1077,7 +1508,13 @@ export function parseSrtToDubbingSegments(
   let maleVoiceIdx = 0;
   let femaleVoiceIdx = 0;
 
-  const getOrAssignCharacterVoice = (speaker: string, text: string): { voiceId: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr'; gender: 'male' | 'female' } => {
+  const getOrAssignCharacterVoice = (
+    speaker: string,
+    text: string
+  ): {
+    voiceId: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+    gender: 'male' | 'female' | 'uncertain';
+  } => {
     if (!speakerVoiceMap.has(speaker)) {
       const detectedGender = inferCharacterGender(speaker, text);
       speakerGenderMap.set(speaker, detectedGender);
@@ -1086,15 +1523,18 @@ export function parseSrtToDubbingSegments(
       if (detectedGender === 'female') {
         assigned = femaleVoicePool[femaleVoiceIdx % femaleVoicePool.length];
         femaleVoiceIdx++;
-      } else {
+      } else if (detectedGender === 'male') {
         assigned = maleVoicePool[maleVoiceIdx % maleVoicePool.length];
         maleVoiceIdx++;
+      } else {
+        // Uncertain gender: preserve user's selected defaultVoice but keep gender flagged as 'uncertain'
+        assigned = defaultVoice;
       }
       speakerVoiceMap.set(speaker, assigned);
     }
     return {
       voiceId: speakerVoiceMap.get(speaker) || defaultVoice,
-      gender: speakerGenderMap.get(speaker) || 'male',
+      gender: speakerGenderMap.get(speaker) || 'uncertain',
     };
   };
 

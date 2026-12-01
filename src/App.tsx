@@ -25,6 +25,9 @@ import {
   AudioMixConfig,
   DubbingSegment,
   ExternalProviderConfig,
+  KOKORO_VOICE_BY_PERSONA,
+  KokoroVoiceId,
+  SpeakerGender,
   VoicePersonaId,
   GlobalSourceLanguage,
   IndianVocalDialect,
@@ -36,11 +39,13 @@ import {
 import {
   analyzeOriginalBgmSignature,
   analyzeOriginalVoiceProfile,
+  analyzeSegmentVoiceProfile,
   arrayBufferToBase64,
   computeWaveformPeaks,
   countSyllables,
   decodeBase64Audio,
   encodeAudioBufferToWav,
+  fitSegmentAudioToDialogueWindow,
   generateSrtSubtitles,
   getAudioContext,
   inferCharacterGender,
@@ -149,14 +154,27 @@ async function safeFetchJson(
 }
 
 /**
- * Normalizes speaker labels across transcription windows (e.g. "[Male - Character 1]", "Character 1", "Speaker 1", "Narrator")
- * into a single canonical character identity key so the same speaker NEVER gets assigned two different voices mid-video.
+ * Normalizes speaker labels across transcription windows (e.g. "Female Speaker 1", "Male Speaker 1", "Character 1")
+ * into a canonical character identity key so the same speaker retains one consistent gender-matched voice across the full video.
  */
 function normalizeCanonicalSpeakerKey(
   rawSpeaker: string | undefined,
-  gender: 'male' | 'female'
+  gender: SpeakerGender
 ): string {
-  const cleaned = (rawSpeaker || '')
+  const raw = (rawSpeaker || '').trim();
+  if (/^female\s+speaker\s*\d+$/i.test(raw)) {
+    const num = raw.match(/\d+/)?.[0] || '1';
+    return `Female Speaker ${num}`;
+  }
+  if (/^male\s+speaker\s*\d+$/i.test(raw)) {
+    const num = raw.match(/\d+/)?.[0] || '1';
+    return `Male Speaker ${num}`;
+  }
+  if (/uncertain/i.test(raw) || gender === 'uncertain') {
+    return 'Speaker (Uncertain Gender)';
+  }
+
+  const cleaned = raw
     .replace(/^\[|\]$/g, '')
     .replace(/^\(|\)$/g, '')
     .replace(/^(?:male|female|man|woman|boy|girl)\s*[-:–—/]\s*/i, '')
@@ -169,10 +187,10 @@ function normalizeCanonicalSpeakerKey(
       cleaned
     )
   ) {
-    return gender === 'female' ? 'Female Character 1' : 'Character 1';
+    return gender === 'female' ? 'Female Speaker 1' : 'Male Speaker 1';
   }
   if (/^(?:character\s*2|speaker\s*2)$/i.test(cleaned)) {
-    return gender === 'female' ? 'Female Character 2' : 'Character 2';
+    return gender === 'female' ? 'Female Speaker 2' : 'Male Speaker 2';
   }
   return cleaned;
 }
@@ -183,6 +201,7 @@ export default function App() {
   const [selectedReel, setSelectedReel] = useState<SampleReelPreset>(STUDIO_SAMPLE_REELS[0]);
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const uploadedVideoFileRef = useRef<File | null>(null);
 
   const [durationSeconds, setDurationSeconds] = useState<number>(
     STUDIO_SAMPLE_REELS[0].durationSeconds
@@ -216,7 +235,7 @@ export default function App() {
   );
   const originalPitchHzRef = useRef<number>(134);
   const [characterMatchBadge, setCharacterMatchBadge] = useState<string>(
-    'Warm Male Creator (~134 Hz) · Locked: Charon (Aarav) | BGM Match: D Minor (146.8 Hz) · 108 BPM'
+    'Warm Male Lead (~134 Hz) · Voice: Charon (hm_omega) | BGM Match: D Minor (146.8 Hz) · 108 BPM'
   );
 
   // Extracted Original AudioBuffer & Waveform
@@ -235,7 +254,10 @@ export default function App() {
   // Timecoded Dubbing Segments
   const [segments, setSegments] = useState<DubbingSegment[]>(() =>
     STUDIO_SAMPLE_REELS[0].segments.map((s, idx) => {
-      const gen = inferCharacterGender(s.speaker, s.englishText);
+      const reelIsFemale = ['Kore', 'Zephyr'].includes(STUDIO_SAMPLE_REELS[0].defaultVoice);
+      const inferred = inferCharacterGender(s.speaker, `${s.englishText} ${s.hindiDevanagari}`);
+      const gen: SpeakerGender =
+        inferred !== 'uncertain' ? inferred : reelIsFemale ? 'female' : 'male';
       const assignedVoice: VoicePersonaId =
         gen === 'female'
           ? ['Kore', 'Zephyr'].includes(STUDIO_SAMPLE_REELS[0].defaultVoice)
@@ -251,6 +273,7 @@ export default function App() {
         endTime: s.endTime,
         speaker: s.speaker,
         gender: gen,
+        kokoroVoiceId: KOKORO_VOICE_BY_PERSONA[assignedVoice],
         detectedLanguage: s.detectedLanguage,
         englishText: s.englishText,
         hindiDevanagari: s.hindiDevanagari,
@@ -440,7 +463,7 @@ export default function App() {
   // Synthesize a single segment's realistic Indian Hindi WAV via /api/dubbing/tts
   const synthesizeSegmentHelper = async (
     seg: DubbingSegment,
-    lockedVoiceOverride?: VoicePersonaId
+    explicitSpeakerVoice?: VoicePersonaId
   ): Promise<DubbingSegment> => {
     let textToSpeak = (seg.hindiDevanagari || seg.hinglishRoman || '').trim();
     if (!textToSpeak && seg.englishText?.trim()) {
@@ -466,45 +489,94 @@ export default function App() {
       throw new Error(`Hindi translation is missing for segment #${seg.index + 1}; refusing to synthesize English fallback.`);
     }
 
-    const lockedVoice = lockedVoiceOverride || seg.voiceId || globalVoiceId;
+    const rawGender = seg.gender || inferCharacterGender(seg.speaker, `${seg.englishText} ${textToSpeak}`);
+    const segGender: SpeakerGender = rawGender === 'uncertain' ? 'male' : rawGender;
+
+    const candidateVoice: VoicePersonaId = explicitSpeakerVoice || seg.voiceId || (segGender === 'female' ? 'Kore' : 'Charon');
+    const FEMALE_PERSONAS: VoicePersonaId[] = ['Kore', 'Zephyr'];
+    const MALE_PERSONAS: VoicePersonaId[] = ['Charon', 'Fenrir', 'Puck'];
+
+    // Enforce gender-matched persona so female speakers NEVER get a male voice and male speakers NEVER get a female voice
+    let resolvedPersona: VoicePersonaId = candidateVoice;
+    if (segGender === 'female' && !FEMALE_PERSONAS.includes(candidateVoice)) {
+      resolvedPersona = 'Kore';
+    } else if (segGender === 'male' && !MALE_PERSONAS.includes(candidateVoice)) {
+      resolvedPersona = 'Charon';
+    }
+
+    const kokoroVoiceName: KokoroVoiceId =
+      seg.kokoroVoiceId &&
+      ((segGender === 'female' && ['hf_alpha', 'hf_beta'].includes(seg.kokoroVoiceId)) ||
+        (segGender === 'male' && ['hm_omega', 'hm_psi'].includes(seg.kokoroVoiceId)))
+        ? seg.kokoroVoiceId
+        : KOKORO_VOICE_BY_PERSONA[resolvedPersona];
+
+    const origStart = typeof seg.originalStartTime === 'number' ? seg.originalStartTime : seg.startTime;
+    const origEnd = typeof seg.originalEndTime === 'number' ? seg.originalEndTime : seg.endTime;
+    const targetWindowSec = Math.max(0.45, origEnd - origStart);
+    const estHindiSyllables = Math.max(2, countSyllables(textToSpeak));
+    // Natural Hindi delivery is ~4.8 syllables/sec at speed 1.0; gently pre-pace Kokoro speed (0.92..1.24)
+    const estimatedNaturalSec = estHindiSyllables / 4.8;
+    const initialKokoroSpeed = Number(
+      Math.max(0.92, Math.min(1.24, estimatedNaturalSec / targetWindowSec)).toFixed(2)
+    );
 
     const { ok, data } = await safeFetchJson('/api/dubbing/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: textToSpeak,
-        voiceName: 'hf_alpha',
-        speed: 1.0,
+        voiceName: kokoroVoiceName,
+        gender: segGender,
+        speaker: seg.speaker,
+        speed: initialKokoroSpeed,
       }),
     });
 
-    if (!ok || !data?.audioBase64) {
+    const base64Audio = typeof data?.audioBase64 === 'string' ? data.audioBase64.trim() : '';
+    if (!ok || !base64Audio) {
       throw new Error(
         data?.error || `Failed to synthesize realistic Indian voice for segment #${seg.index + 1}`
       );
     }
 
-    const decodedBuf = await decodeBase64Audio(data.audioBase64);
-    // STRICT PITCH LOCK: Keep playbackRate at 1.00 across all segments so Web Audio API never shifts speaker pitch
-    const computedRate = 1.0;
+    const decodedBuf = await decodeBase64Audio(base64Audio);
+    const fitCheck = fitSegmentAudioToDialogueWindow(
+      decodedBuf,
+      { ...seg, startTime: origStart, endTime: origEnd, originalStartTime: origStart, originalEndTime: origEnd },
+      undefined,
+      mixConfig.autoTimeStretchLipSync !== false
+    );
+    const confirmedKokoroVoice: KokoroVoiceId =
+      data?.voice && ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi'].includes(data.voice)
+        ? (data.voice as KokoroVoiceId)
+        : kokoroVoiceName;
 
     return {
       ...seg,
-      voiceId: lockedVoice,
-      generatedWavBase64: data.audioBase64,
-      generatedMimeType: data.mimeType || 'audio/wav',
-      rawAudioDuration: decodedBuf.duration,
-      playbackRate: computedRate,
+      startTime: origStart,
+      endTime: origEnd,
+      originalStartTime: origStart,
+      originalEndTime: origEnd,
+      originalDuration: fitCheck.originalDuration,
+      gender: segGender,
+      voiceId: resolvedPersona,
+      kokoroVoiceId: confirmedKokoroVoice,
+      generatedWavBase64: base64Audio,
+      generatedMimeType: data?.mimeType || 'audio/wav',
+      rawAudioDuration: fitCheck.rawAudioDuration,
+      fittedAudioDuration: fitCheck.fittedAudioDuration,
+      timeStretchRatio: fitCheck.timeStretchRatio,
+      timingFitStatus: fitCheck.timingFitStatus,
+      timingFitMessage: fitCheck.timingFitMessage,
+      playbackRate: 1.0,
       isSynthesizing: false,
     };
   };
 
-  // STAGE 4, 5, 6: Synthesize All Indian Voices with 100% Locked Character Identity, Render Full-Length Mix & Calibrate Lip-Sync
+  // STAGE 4, 5, 6: Synthesize All Indian Voices with Per-Speaker Gender Preservation, Render Full-Length Mix & Calibrate Lip-Sync
   const runStage4To6VoiceAndMix = useCallback(
-    async (
-      segsInput?: DubbingSegment[],
-      lockedVoiceOverride?: VoicePersonaId
-    ): Promise<AudioBuffer | null> => {
+    async (segsInput?: DubbingSegment[]): Promise<AudioBuffer | null> => {
       const targetSegs = segsInput || segments;
       if (targetSegs.length === 0) return null;
 
@@ -513,17 +585,30 @@ export default function App() {
       let maleCounter = 0;
       let femaleCounter = 0;
 
-      // Character-locked voice map: normalizes speaker labels so the same character strictly retains 1 gender-accurate voice for the entire video
+      // Character-locked voice map: normalizes speaker labels so each character retains 1 consistent gender-matched voice for the entire video
       const characterVoiceLockMap = new Map<string, VoicePersonaId>();
+      const characterGenderLockMap = new Map<string, 'male' | 'female'>();
+
       targetSegs.forEach((s) => {
-        const gen = s.gender || inferCharacterGender(s.speaker, s.englishText);
+        const inferred =
+          s.gender && s.gender !== 'uncertain'
+            ? s.gender
+            : inferCharacterGender(s.speaker, `${s.englishText} ${s.hindiDevanagari}`);
+        const gen: 'male' | 'female' =
+          inferred === 'female'
+            ? 'female'
+            : inferred === 'male'
+            ? 'male'
+            : FEMALE_VOICES.includes(s.voiceId)
+            ? 'female'
+            : 'male';
         const canonicalKey = normalizeCanonicalSpeakerKey(s.speaker, gen);
+
         if (!characterVoiceLockMap.has(canonicalKey)) {
+          characterGenderLockMap.set(canonicalKey, gen);
           if (gen === 'female') {
             const preferredFemale: VoicePersonaId =
-              lockedVoiceOverride && FEMALE_VOICES.includes(lockedVoiceOverride)
-                ? lockedVoiceOverride
-                : s.voiceId && FEMALE_VOICES.includes(s.voiceId)
+              s.voiceId && FEMALE_VOICES.includes(s.voiceId)
                 ? s.voiceId
                 : FEMALE_VOICES.includes(globalVoiceId)
                 ? globalVoiceId
@@ -542,9 +627,7 @@ export default function App() {
             femaleCounter++;
           } else {
             const preferredMale: VoicePersonaId =
-              lockedVoiceOverride && MALE_VOICES.includes(lockedVoiceOverride)
-                ? lockedVoiceOverride
-                : s.voiceId && MALE_VOICES.includes(s.voiceId)
+              s.voiceId && MALE_VOICES.includes(s.voiceId)
                 ? s.voiceId
                 : MALE_VOICES.includes(globalVoiceId)
                 ? globalVoiceId
@@ -574,43 +657,64 @@ export default function App() {
       }));
       setActiveStage(4);
       setErrorMessage(null);
+
+      const speakerSummary = Array.from(characterVoiceLockMap.entries())
+        .map(([spk, vId]) => `${spk} → ${KOKORO_VOICE_BY_PERSONA[vId]} (${vId})`)
+        .join(', ');
+
       setStatusBanner(
-        `Stage 4: Synthesizing ${targetSegs.length} segments with locked character voice (${
-          characterVoiceLockMap.size > 1 ? `${characterVoiceLockMap.size} Distinct Characters` : '100% Single-Speaker Voice Lock'
-        })...`
+        `Stage 4: Synthesizing ${targetSegs.length} segments with per-speaker gender preservation (${speakerSummary})...`
       );
 
       setSegments((prev) =>
         prev.map((s) => {
-          const gen = s.gender || inferCharacterGender(s.speaker, s.englishText);
+          const gen: SpeakerGender =
+            s.gender && s.gender !== 'uncertain'
+              ? s.gender
+              : FEMALE_VOICES.includes(s.voiceId)
+              ? 'female'
+              : 'male';
           const canonicalKey = normalizeCanonicalSpeakerKey(s.speaker, gen);
+          const lockedPersona = characterVoiceLockMap.get(canonicalKey) || s.voiceId;
           return {
             ...s,
             speaker: canonicalKey,
-            voiceId: characterVoiceLockMap.get(canonicalKey) || s.voiceId || globalVoiceId,
+            gender: characterGenderLockMap.get(canonicalKey) || gen,
+            voiceId: lockedPersona,
+            kokoroVoiceId: KOKORO_VOICE_BY_PERSONA[lockedPersona],
             isSynthesizing: true,
           };
         })
       );
 
       try {
-        // Synthesize sequentially (1 by 1 with 350ms pacing) so Free Tier RPM limits NEVER trigger on segment #7+
         const updatedSegs: DubbingSegment[] = [...targetSegs];
         for (let i = 0; i < targetSegs.length; i++) {
-          const gen =
-            targetSegs[i].gender ||
-            inferCharacterGender(targetSegs[i].speaker, targetSegs[i].englishText);
-          const canonicalKey = normalizeCanonicalSpeakerKey(targetSegs[i].speaker, gen);
-          const segVoice =
-            characterVoiceLockMap.get(canonicalKey) ||
-            targetSegs[i].voiceId ||
-            lockedVoiceOverride ||
-            globalVoiceId;
-          const seg = { ...targetSegs[i], speaker: canonicalKey, voiceId: segVoice };
+          const s = targetSegs[i];
+          const gen: 'male' | 'female' =
+            s.gender === 'female'
+              ? 'female'
+              : s.gender === 'male'
+              ? 'male'
+              : FEMALE_VOICES.includes(s.voiceId)
+              ? 'female'
+              : 'male';
+          const canonicalKey = normalizeCanonicalSpeakerKey(s.speaker, gen);
+          const resolvedGender = characterGenderLockMap.get(canonicalKey) || gen;
+          const segVoice = characterVoiceLockMap.get(canonicalKey) || s.voiceId;
+          const kokoroVoice = KOKORO_VOICE_BY_PERSONA[segVoice];
+
+          const seg: DubbingSegment = {
+            ...s,
+            speaker: canonicalKey,
+            gender: resolvedGender,
+            voiceId: segVoice,
+            kokoroVoiceId: kokoroVoice,
+          };
           setStatusBanner(
-            `Stage 4: Synthesizing locked Indian voice [${segVoice}] for ${seg.speaker} (${i + 1} / ${
-              targetSegs.length
-            } segments)...`
+            `Stage 4: Synthesizing ${seg.speaker} (${resolvedGender}) with Kokoro voice [${kokoroVoice} / ${segVoice}] (${
+              i + 1
+            } / ${targetSegs.length} segments)...`
           );
 
           let synthesized: DubbingSegment | null = null;
@@ -636,18 +740,62 @@ export default function App() {
           }
         }
 
-        // Keep segment startTime locked to the original video timecode so the Hindi voiceover matches the video actors
-        const alignedSegs = updatedSegs.map((seg) => {
-          const rawDur = seg.rawAudioDuration || Math.max(1.2, seg.endTime - seg.startTime);
-          const rate = seg.playbackRate || 1.0;
-          const playDur = rawDur / rate;
-          const end = Number(Math.max(seg.endTime, seg.startTime + playDur).toFixed(2));
-          return {
+        // Strictly preserve original startTime and endTime for every dialogue segment (never overwrite endTime!)
+        // and evaluate duration-aware pitch-preserving WSOLA fit against the next segment boundary.
+        const sortedUpdated = [...updatedSegs].sort((a, b) => a.startTime - b.startTime);
+        const alignedSegs: DubbingSegment[] = [];
+        const overflowWarnings: string[] = [];
+
+        for (let i = 0; i < sortedUpdated.length; i++) {
+          const seg = sortedUpdated[i];
+          const nextSeg = i + 1 < sortedUpdated.length ? sortedUpdated[i + 1] : undefined;
+          const origStart = typeof seg.originalStartTime === 'number' ? seg.originalStartTime : seg.startTime;
+          const origEnd = typeof seg.originalEndTime === 'number' ? seg.originalEndTime : seg.endTime;
+          const origDur = Number(Math.max(0.35, origEnd - origStart).toFixed(2));
+
+          if (seg.generatedWavBase64) {
+            try {
+              const rawBuf = await decodeBase64Audio(seg.generatedWavBase64);
+              const fit = fitSegmentAudioToDialogueWindow(
+                rawBuf,
+                { ...seg, startTime: origStart, endTime: origEnd, originalStartTime: origStart, originalEndTime: origEnd },
+                nextSeg,
+                mixConfig.autoTimeStretchLipSync !== false
+              );
+              if (fit.timingFitStatus === 'overflow_warn') {
+                overflowWarnings.push(
+                  `Cue #${seg.index + 1} (${origStart.toFixed(2)}s–${origEnd.toFixed(2)}s): raw ${fit.rawAudioDuration.toFixed(2)}s → fitted ${fit.fittedAudioDuration.toFixed(2)}s (${fit.timeStretchRatio.toFixed(2)}x)`
+                );
+              }
+              alignedSegs.push({
+                ...seg,
+                startTime: origStart,
+                endTime: origEnd,
+                originalStartTime: origStart,
+                originalEndTime: origEnd,
+                originalDuration: origDur,
+                rawAudioDuration: fit.rawAudioDuration,
+                fittedAudioDuration: fit.fittedAudioDuration,
+                timeStretchRatio: fit.timeStretchRatio,
+                timingFitStatus: fit.timingFitStatus,
+                timingFitMessage: fit.timingFitMessage,
+                playbackRate: 1.0,
+              });
+              continue;
+            } catch {
+              // Fall through if decode fails
+            }
+          }
+
+          alignedSegs.push({
             ...seg,
-            startTime: seg.startTime,
-            endTime: end,
-          };
-        });
+            startTime: origStart,
+            endTime: origEnd,
+            originalStartTime: origStart,
+            originalEndTime: origEnd,
+            originalDuration: origDur,
+          });
+        }
 
         setSegments(alignedSegs);
 
@@ -658,21 +806,22 @@ export default function App() {
         );
 
         const masterBuf = await rebuildMasterMix(alignedSegs, mixConfig);
-        if (masterBuf && masterBuf.duration > durationSecondsRef.current) {
-          updateDurationSeconds(masterBuf.duration);
-        }
 
         setStageStatus((prev) => ({ ...prev, 5: 'completed', 6: 'processing' }));
         setActiveStage(6);
         setStatusBanner(
-          'Stage 6: Aligning Hindi visemes and locking segment time-stretch to speaker mouth movements...'
+          'Stage 6: Aligning Hindi visemes and locking WSOLA pitch-preserved segment durations to speaker mouth movements...'
         );
 
         await new Promise((r) => setTimeout(r, 150));
         setStageStatus((prev) => ({ ...prev, 6: 'completed' }));
         setAudioMode('hindi_master');
+        const fitSummary =
+          overflowWarnings.length > 0
+            ? ` Note: ${overflowWarnings.length} segment(s) required max tempo compression (${overflowWarnings.join('; ')}).`
+            : ' All segments fitted cleanly within their original dialogue windows.';
         setStatusBanner(
-          'Full-Length Hindi Dubbing Complete! Press Play on the Video Monitor to watch your video dubbed in realistic Indian Hindi.'
+          `Full-Length Lip-Synced Hindi Dubbing Complete (${speakerSummary})!${fitSummary}`
         );
         return masterBuf;
       } catch (err: any) {
@@ -688,7 +837,7 @@ export default function App() {
     [segments, mixConfig, indianDialect, providerConfig, rebuildMasterMix, updateDurationSeconds]
   );
 
-  // StartPlaybackWithBuffer helper so we can start playing immediately after auto-dubbing an uploaded video
+  // StartPlaybackWithBuffer helper with frame-accurate video seek synchronization and hardware AudioContext clock
   const startPlaybackWithBuffer = useCallback(
     async (
       bufferToPlay: AudioBuffer | null,
@@ -700,23 +849,46 @@ export default function App() {
       const ctx = getAudioContext();
       await ctx.resume();
 
-      setCurrentTime(offset);
+      const safeOffset = Math.max(0, offset);
+      setCurrentTime(safeOffset);
 
+      // Wait for HTMLVideoElement to finish seeking to safeOffset BEFORE starting Web Audio
+      // so audio never plays ahead of the video while the video decoder is still seeking!
+      if (isUploadedVideo && videoRef.current) {
+        const vid = videoRef.current;
+        vid.playbackRate = 1.0; // Strictly preserve original video playback speed
+        if (Math.abs(vid.currentTime - safeOffset) > 0.03) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              vid.removeEventListener('seeked', finish);
+              resolve();
+            };
+            vid.addEventListener('seeked', finish, { once: true });
+            setTimeout(finish, 450);
+            vid.currentTime = safeOffset;
+          });
+        }
+      }
+
+      const audioStartCtxTime = ctx.currentTime;
       if (bufferToPlay) {
         const source = ctx.createBufferSource();
         source.buffer = bufferToPlay;
+        source.playbackRate.value = 1.0;
         source.connect(ctx.destination);
-        source.start(0, offset);
+        source.start(0, safeOffset);
         activeSourceNodeRef.current = source;
       }
 
       if (isUploadedVideo && videoRef.current) {
-        videoRef.current.currentTime = offset;
-        videoRef.current.play().catch(() => {});
+        await videoRef.current.play().catch(() => {});
       }
 
       playStartWallTimeRef.current = performance.now();
-      playStartOffsetRef.current = offset;
+      playStartOffsetRef.current = safeOffset;
       setIsPlaying(true);
 
       const targetPlayDuration = Math.max(
@@ -728,21 +900,22 @@ export default function App() {
       let lastUiUpdate = 0;
       const tick = () => {
         const now = performance.now();
-        const elapsed = (now - playStartWallTimeRef.current) / 1000;
+        // Drive timeline from hardware AudioContext clock for zero drift
+        const elapsed = Math.max(0, ctx.currentTime - audioStartCtxTime);
         const nextTime = playStartOffsetRef.current + elapsed;
         if (nextTime >= targetPlayDuration) {
           setCurrentTime(targetPlayDuration);
           stopPlayback();
           return;
         }
-        if (now - lastUiUpdate >= 100) {
+        if (now - lastUiUpdate >= 50) {
           lastUiUpdate = now;
           setCurrentTime(nextTime);
 
-          // Only resync if video has drifted noticeably (>1.2s), preserving hardware decoder fluidity without stutter
+          // Tight 90ms audio-video lip-sync lock while preserving original 1.0x video frame rate
           if (isUploadedVideo && videoRef.current && !videoRef.current.paused) {
             const vTime = videoRef.current.currentTime;
-            if (Math.abs(vTime - nextTime) > 1.2) {
+            if (Math.abs(vTime - nextTime) > 0.09) {
               videoRef.current.currentTime = nextTime;
             }
           }
@@ -841,9 +1014,12 @@ export default function App() {
     setGlobalVoiceId(reel.defaultVoice);
     initSampleReelAudio(reel);
 
+    const reelIsFemale = ['Kore', 'Zephyr'].includes(reel.defaultVoice);
     setSegments(
       reel.segments.map((s, idx) => {
-        const gen = inferCharacterGender(s.speaker, s.englishText);
+        const inferred = inferCharacterGender(s.speaker, `${s.englishText} ${s.hindiDevanagari}`);
+        const gen: SpeakerGender =
+          inferred !== 'uncertain' ? inferred : reelIsFemale ? 'female' : 'male';
         const assignedVoice: VoicePersonaId =
           gen === 'female'
             ? ['Kore', 'Zephyr'].includes(reel.defaultVoice)
@@ -859,6 +1035,7 @@ export default function App() {
           endTime: s.endTime,
           speaker: s.speaker,
           gender: gen,
+          kokoroVoiceId: KOKORO_VOICE_BY_PERSONA[assignedVoice],
           detectedLanguage: s.detectedLanguage,
           englishText: s.englishText,
           hindiDevanagari: s.hindiDevanagari,
@@ -901,7 +1078,7 @@ export default function App() {
       initSampleReelAudio(selectedReel);
     }
     const fullBuf = originalAudioBufferRef.current!;
-    const targetRate = 8000;
+    const targetRate = 16000;
     const wavBuf = encodeAudioBufferToWav(fullBuf, targetRate, Math.min(32, fullBuf.duration), 0);
     const b64 = arrayBufferToBase64(wavBuf);
     setExtractedWavBase64(b64);
@@ -933,7 +1110,7 @@ export default function App() {
     const collectedRawSegs: any[] = [];
     const fullAudioBuf = originalAudioBufferRef.current;
 
-    // For uploaded videos with a decoded AudioBuffer, transcribe in compact 30-second 8kHz windows
+    // For uploaded videos with a decoded AudioBuffer, transcribe in compact 30-second 16kHz windows
     if (isCustomUpload && fullAudioBuf && fullAudioBuf.duration > 32) {
       const windowSec = 30;
       const totalWindows = Math.ceil(targetDur / windowSec);
@@ -1051,8 +1228,8 @@ export default function App() {
         throw new Error(result?.data?.error || `Transcription failed with HTTP status ${result?.status || 500}`);
       }
 
-      if (Array.isArray(data?.segments)) {
-        collectedRawSegs.push(...data.segments);
+      if (Array.isArray(result?.data?.segments)) {
+        collectedRawSegs.push(...result.data.segments);
       }
     }
 
@@ -1066,48 +1243,135 @@ export default function App() {
     }
 
     const speakerVoiceMap = new Map<string, VoicePersonaId>();
-    const speakerGenderMap = new Map<string, 'male' | 'female'>();
+    const speakerGenderMap = new Map<string, SpeakerGender>();
     const primaryMaleVoice: VoicePersonaId =
       preferredLeadVoice && ['Charon', 'Fenrir', 'Puck'].includes(preferredLeadVoice)
         ? preferredLeadVoice
         : ['Charon', 'Fenrir', 'Puck'].includes(globalVoiceId)
         ? globalVoiceId
         : 'Charon';
+    const primaryFemaleVoice: VoicePersonaId =
+      preferredLeadVoice && ['Kore', 'Zephyr'].includes(preferredLeadVoice)
+        ? preferredLeadVoice
+        : ['Kore', 'Zephyr'].includes(globalVoiceId)
+        ? globalVoiceId
+        : 'Kore';
     const maleVoicePool: VoicePersonaId[] = [
       primaryMaleVoice,
       ...(['Charon', 'Fenrir', 'Puck'] as VoicePersonaId[]).filter((v) => v !== primaryMaleVoice),
     ];
-    const femaleVoicePool: VoicePersonaId[] = ['Kore', 'Zephyr'];
+    const femaleVoicePool: VoicePersonaId[] = [
+      primaryFemaleVoice,
+      ...(['Kore', 'Zephyr'] as VoicePersonaId[]).filter((v) => v !== primaryFemaleVoice),
+    ];
     let mIdx = 0;
     let fIdx = 0;
+    const uncertainCues: string[] = [];
 
     const nextSegments: DubbingSegment[] = rawSegs.map((item: any, idx: number) => {
       const eng = item.englishText || '';
-      const rawSpk = item.speaker || 'Character 1';
-      const gen: 'male' | 'female' = item.gender || inferCharacterGender(rawSpk, eng);
+      const startTime = typeof item.startTime === 'number' ? item.startTime : idx * 4.5;
+      const endTime = typeof item.endTime === 'number' ? item.endTime : (idx + 1) * 4.2;
+
+      // Cross-check segment acoustic pitch from decoded AudioBuffer + server pitch analysis + lexical cues
+      const clientAcoustic = analyzeSegmentVoiceProfile(
+        fullAudioBuf,
+        startTime,
+        endTime,
+        item.speaker || '',
+        eng
+      );
+
+      let gen: SpeakerGender = 'uncertain';
+      if (item.gender === 'female' || item.gender === 'male') {
+        gen = item.gender;
+      } else if (clientAcoustic.gender === 'female' || clientAcoustic.gender === 'male') {
+        gen = clientAcoustic.gender;
+      } else if (!isCustomUpload) {
+        const reelFemale = ['Kore', 'Zephyr'].includes(selectedReel.defaultVoice);
+        gen = reelFemale ? 'female' : 'male';
+      } else {
+        gen = 'uncertain';
+      }
+
+      const pitchHz =
+        typeof item.estimatedPitchHz === 'number' && item.estimatedPitchHz > 0
+          ? item.estimatedPitchHz
+          : clientAcoustic.estimatedPitchHz;
+      const confidence =
+        typeof item.genderConfidence === 'number' && item.genderConfidence > 0
+          ? item.genderConfidence
+          : clientAcoustic.confidence;
+      const uncertaintyReason =
+        gen === 'uncertain'
+          ? item.genderUncertaintyReason || clientAcoustic.reason
+          : undefined;
+
+      const rawSpk =
+        item.speaker ||
+        (gen === 'female'
+          ? 'Female Speaker 1'
+          : gen === 'male'
+          ? 'Male Speaker 1'
+          : 'Speaker (Uncertain Gender)');
       const spk = normalizeCanonicalSpeakerKey(rawSpk, gen);
 
-      if (!speakerVoiceMap.has(spk)) {
+      if (gen === 'uncertain') {
+        uncertainCues.push(`Cue #${idx + 1} (${spk}${pitchHz ? `, ~${pitchHz} Hz` : ''})`);
+      }
+
+      if (!speakerVoiceMap.has(spk) && gen !== 'uncertain') {
         speakerGenderMap.set(spk, gen);
         if (gen === 'female') {
-          speakerVoiceMap.set(spk, femaleVoicePool[fIdx % femaleVoicePool.length]);
+          const v: VoicePersonaId =
+            item.voiceId && ['Kore', 'Zephyr'].includes(item.voiceId)
+              ? item.voiceId
+              : femaleVoicePool[fIdx % femaleVoicePool.length];
+          speakerVoiceMap.set(spk, v);
           fIdx++;
         } else {
-          speakerVoiceMap.set(spk, maleVoicePool[mIdx % maleVoicePool.length]);
+          const v: VoicePersonaId =
+            item.voiceId && ['Charon', 'Fenrir', 'Puck'].includes(item.voiceId)
+              ? item.voiceId
+              : maleVoicePool[mIdx % maleVoicePool.length];
+          speakerVoiceMap.set(spk, v);
           mIdx++;
         }
       }
 
-      const assignedVoice =
-        item.voiceId || speakerVoiceMap.get(spk) || (gen === 'female' ? 'Kore' : primaryMaleVoice);
+      const assignedVoice: VoicePersonaId =
+        gen === 'female'
+          ? speakerVoiceMap.get(spk) || primaryFemaleVoice
+          : gen === 'male'
+          ? speakerVoiceMap.get(spk) || primaryMaleVoice
+          : 'Kore';
+
+      const assignedKokoroVoice: KokoroVoiceId | undefined =
+        gen === 'uncertain'
+          ? undefined
+          : item.kokoroVoiceId &&
+            ((gen === 'female' && ['hf_alpha', 'hf_beta'].includes(item.kokoroVoiceId)) ||
+              (gen === 'male' && ['hm_omega', 'hm_psi'].includes(item.kokoroVoiceId)))
+          ? (item.kokoroVoiceId as KokoroVoiceId)
+          : KOKORO_VOICE_BY_PERSONA[assignedVoice];
+
+      const origStart = typeof item.originalStartTime === 'number' ? item.originalStartTime : startTime;
+      const origEnd = typeof item.originalEndTime === 'number' ? item.originalEndTime : endTime;
 
       return {
         id: `seg-${idx + 1}-${Date.now()}`,
         index: idx,
-        startTime: typeof item.startTime === 'number' ? item.startTime : idx * 4.5,
-        endTime: typeof item.endTime === 'number' ? item.endTime : (idx + 1) * 4.2,
+        startTime: origStart,
+        endTime: origEnd,
+        originalStartTime: origStart,
+        originalEndTime: origEnd,
+        originalDuration: Number(Math.max(0.35, origEnd - origStart).toFixed(2)),
         speaker: spk,
         gender: gen,
+        estimatedPitchHz: pitchHz,
+        genderConfidence: confidence,
+        genderUncertaintyReason: uncertaintyReason,
+        kokoroVoiceId: assignedKokoroVoice,
         detectedLanguage: item.detectedLanguage || 'Detected Speech',
         englishText: eng,
         hindiDevanagari: '',
@@ -1127,12 +1391,47 @@ export default function App() {
       transcriptionResumeRef.current.windows.clear();
     }
     setStageStatus((prev) => ({ ...prev, 2: 'completed' }));
-    setStatusBanner(
-      `Stage 2 Complete: Transcribed ${nextSegments.length} timecoded dialogue segments across the full ${targetDur.toFixed(
-        1
-      )}s video.`
-    );
+
+    const castingReport = Array.from(speakerVoiceMap.entries())
+      .map(([spk, vId]) => `${spk}: ${KOKORO_VOICE_BY_PERSONA[vId]} (${vId})`)
+      .join(' · ');
+
+    if (uncertainCues.length > 0) {
+      const warnMsg = `Gender Uncertainty Report: Could not determine speaker gender with confidence for ${uncertainCues.join(
+        ', '
+      )}. No male voice was silently assumed—please select Female (hf_alpha / hf_beta) or Male (hm_omega / hm_psi) for uncertain cues.`;
+      setErrorMessage(warnMsg);
+      setStatusBanner(warnMsg);
+    } else {
+      setStatusBanner(
+        `Stage 2 Complete: Transcribed ${nextSegments.length} segments across ${targetDur.toFixed(
+          1
+        )}s (${castingReport || 'Per-Speaker Voice Lock'}).`
+      );
+    }
     return nextSegments;
+  };
+
+  const handleAutoResolveUncertainGenders = () => {
+    setSegments((prev) =>
+      prev.map((s) => {
+        if (s.gender === 'uncertain') {
+          const pitch = s.estimatedPitchHz || 142;
+          const resolvedGender: 'male' | 'female' = pitch >= 145 ? 'female' : 'male';
+          const resolvedVoice: VoicePersonaId = resolvedGender === 'female' ? 'Kore' : 'Charon';
+          const resolvedKokoro: KokoroVoiceId = resolvedGender === 'female' ? 'hf_alpha' : 'hm_omega';
+          return {
+            ...s,
+            gender: resolvedGender,
+            voiceId: resolvedVoice,
+            kokoroVoiceId: resolvedKokoro,
+          };
+        }
+        return s;
+      })
+    );
+    setStatusBanner('Successfully auto-resolved all uncertain speaker genders to valid male/female Kokoro voices.');
+    setErrorMessage(null);
   };
 
   // STAGE 3: Global Language -> Realistic Indian Hindi Adaptation (batched for long videos)
@@ -1172,32 +1471,52 @@ export default function App() {
           );
         }
 
-        const { ok, data } = await safeFetchJson('/api/dubbing/translate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            style: targetStyle,
-            sourceLanguage,
-            indianDialect: targetDialect,
-            segments: batch.map((s) => ({
-              id: s.id,
-              startTime: s.startTime,
-              endTime: s.endTime,
-              speaker: s.speaker,
-              detectedLanguage: s.detectedLanguage,
-              englishText: s.englishText,
-              hindiDevanagari: s.hindiDevanagari,
-              hinglishRoman: s.hinglishRoman,
-              emotionPrompt: s.emotionPrompt,
-            })),
-          }),
-        });
+        let result: { ok: boolean; status: number; data: any } | null = null;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          result = await safeFetchJson('/api/dubbing/translate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              style: targetStyle,
+              sourceLanguage,
+              indianDialect: targetDialect,
+              segments: batch.map((s) => ({
+                id: s.id,
+                startTime: s.startTime,
+                endTime: s.endTime,
+                speaker: s.speaker,
+                gender: s.gender,
+                detectedLanguage: s.detectedLanguage,
+                englishText: s.englishText,
+                hindiDevanagari: s.hindiDevanagari,
+                hinglishRoman: s.hinglishRoman,
+                emotionPrompt: s.emotionPrompt,
+              })),
+            }),
+          });
 
-        if (!ok) {
-          throw new Error(data?.error || 'Stage 3 Hindi adaptation failed.');
+          if (result.ok) break;
+          const retryable = result.status === 429 || result.status >= 500;
+          if (!retryable || attempt === 5) break;
+
+          const serverDelay = Number(result.data?.retryAfterSeconds);
+          const backoffSeconds = Math.min(90, 5 * Math.pow(2, attempt));
+          const waitSeconds = Number.isFinite(serverDelay) && serverDelay > 0
+            ? Math.min(120, Math.max(serverDelay, backoffSeconds))
+            : backoffSeconds;
+          setStatusBanner(
+            `Groq translation rate limit/server busy (HTTP ${result.status}). Waiting ${Math.ceil(
+              waitSeconds
+            )}s before retry ${attempt + 2}/6...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
         }
 
-        const adaptedList: any[] = data.adapted || [];
+        if (!result?.ok) {
+          throw new Error(result?.data?.error || `Stage 3 Hindi adaptation failed with HTTP status ${result?.status || 500}`);
+        }
+
+        const adaptedList: any[] = result.data?.adapted || [];
         batch.forEach((bSeg, bIdx) => {
           const match = adaptedList.find((a) => a.id === bSeg.id) || adaptedList[bIdx];
           if (match) {
@@ -1240,6 +1559,7 @@ export default function App() {
     setIsRunningFullPipeline(true);
 
     const objectUrl = URL.createObjectURL(file);
+    uploadedVideoFileRef.current = file;
     setSourceType('upload');
     setUploadedVideoUrl(objectUrl);
     setUploadedFileName(file.name);
@@ -1298,7 +1618,9 @@ export default function App() {
       setCharacterMatchBadge(
         `${voiceProfile.characterLabel} | BGM Match: ${bgmSig.bgmSummaryLabel}`
       );
-      setGlobalVoiceId(voiceProfile.matchedVoiceId);
+      if (voiceProfile.detectedGender !== 'uncertain') {
+        setGlobalVoiceId(voiceProfile.matchedVoiceId);
+      }
 
       // Preserve 100% of the original video's duration (no 60s truncation)
       const clipDur = Math.max(4, mediaMetadataDur || 0, decodedAudio.duration);
@@ -1308,7 +1630,7 @@ export default function App() {
       setWaveformPeaks(peaks);
       await new Promise((r) => setTimeout(r, 0));
 
-      // Only encode initial <=32s clip at compact 8kHz here; longer videos are windowed in runStage2Transcribe without blocking UI
+      // Encode initial <=32s clip at 16kHz PCM WAV for accurate pitch and Whisper transcription
       let base64Wav = '';
       if (decodedAudio.duration <= 32) {
         const wavArrayBuffer = encodeAudioBufferToWav(decodedAudio, 16000, 32, 0);
@@ -1318,29 +1640,22 @@ export default function App() {
 
       setStageStatus((prev) => ({ ...prev, 1: 'completed' }));
 
-      // Automatically run Stage 2 (Transcribe 100% of user's video into timed sentences with locked primary voice)
-      const rawTranscribedSegs = await runStage2Transcribe(
+      // Automatically run Stage 2 (Transcribe 100% of user's video into timed sentences with per-segment speaker gender detection)
+      const transcribedSegs = await runStage2Transcribe(
         base64Wav || undefined,
         clipDur,
         true,
-        voiceProfile.matchedVoiceId
+        voiceProfile.detectedGender !== 'uncertain' ? voiceProfile.matchedVoiceId : undefined
       );
-      const lockedTranscribedSegs = rawTranscribedSegs.map((s) => ({
-        ...s,
-        voiceId: s.voiceId || voiceProfile.matchedVoiceId,
-      }));
 
       // Automatically run Stage 3 (Translate all segments to Realistic Indian Hindi / Hinglish)
       const hindiAdaptedSegs = await runStage3TranslateHindi(
-        lockedTranscribedSegs,
+        transcribedSegs,
         'conversational_hinglish'
       );
 
-      // Automatically run Stages 4, 5, 6 with the locked character voice so the speaker NEVER changes mid-video!
-      const masterBuf = await runStage4To6VoiceAndMix(
-        hindiAdaptedSegs,
-        voiceProfile.matchedVoiceId
-      );
+      // Automatically run Stages 4, 5, 6 preserving each speaker's individual male/female voice assignment across the video!
+      const masterBuf = await runStage4To6VoiceAndMix(hindiAdaptedSegs);
 
       // Automatically start playing the user's video for its full duration with the newly dubbed Hindi audio!
       if (masterBuf) {
@@ -1422,7 +1737,7 @@ export default function App() {
         setStatusBanner(
           `Synthesizing Indian Hindi character voices for ${hindiSegs.length} movie dialogue cues...`
         );
-        const masterBuf = await runStage4To6VoiceAndMix(hindiSegs, globalVoiceId);
+        const masterBuf = await runStage4To6VoiceAndMix(hindiSegs);
         if (masterBuf) {
           await startPlaybackWithBuffer(masterBuf, 0, sourceType === 'upload', maxEnd);
         }
@@ -1537,16 +1852,22 @@ export default function App() {
     }
   };
 
-  // Audition individual segment WAV through warm Indian studio EQ
+  // Audition individual segment WAV through warm Indian studio EQ (with WSOLA pitch-preserved duration fit)
   const handlePlaySegmentAudio = async (seg: DubbingSegment) => {
     if (!seg.generatedWavBase64) return;
     stopPlayback();
     const ctx = getAudioContext();
     await ctx.resume();
-    const buf = await decodeBase64Audio(seg.generatedWavBase64);
+    const rawBuf = await decodeBase64Audio(seg.generatedWavBase64);
+    const fit = fitSegmentAudioToDialogueWindow(
+      rawBuf,
+      seg,
+      undefined,
+      mixConfig.autoTimeStretchLipSync !== false
+    );
     const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.playbackRate.value = mixConfig.autoTimeStretchLipSync ? seg.playbackRate : 1.0;
+    src.buffer = fit.fittedBuffer;
+    src.playbackRate.value = 1.0;
 
     if (mixConfig.studioWarmthEqEnabled) {
       const chestWarmth = ctx.createBiquadFilter();
@@ -1677,6 +1998,56 @@ export default function App() {
         return;
       }
 
+      // Fast & Frame-Accurate Server FFmpeg MP4 Muxer for Uploaded Video Files:
+      // Preserves 100% original video frame rate, resolution, and timestamps while muxing the time-zero aligned Hindi Master WAV.
+      if (sourceType === 'upload' && uploadedVideoFileRef.current && uploadedVideoFileRef.current.size <= 35 * 1024 * 1024) {
+        try {
+          setStatusBanner(
+            'Stage 6: Muxing frame-accurate MP4 with original video stream and time-zero aligned Hindi Master WAV...'
+          );
+          const videoArrayBuf = await uploadedVideoFileRef.current.arrayBuffer();
+          const videoBase64 = arrayBufferToBase64(videoArrayBuf);
+          const masterWavBuf = encodeAudioBufferToWav(
+            audioToMux,
+            24000,
+            Math.min(300, audioToMux.duration),
+            0,
+            2
+          );
+          const audioWavBase64 = arrayBufferToBase64(masterWavBuf);
+
+          const muxRes = await safeFetchJson('/api/dubbing/export-mp4', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              videoBase64,
+              audioWavBase64,
+            }),
+          });
+
+          if (muxRes.ok && muxRes.data?.mp4Base64) {
+            const binaryStr = window.atob(muxRes.data.mp4Base64);
+            const bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) {
+              bytes[i] = binaryStr.charCodeAt(i);
+            }
+            const mp4Blob = new Blob([bytes.buffer], { type: 'video/mp4' });
+            const url = URL.createObjectURL(mp4Blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `chitravani_hindi_dubbed_video.mp4`;
+            a.click();
+            URL.revokeObjectURL(url);
+            setStatusBanner(
+              'Export Complete: Downloaded frame-accurate Lip-Synced Hindi MP4 video (.mp4) with time-zero aligned audio.'
+            );
+            return;
+          }
+        } catch {
+          // Fall through to browser MediaRecorder muxer if server muxing is unavailable
+        }
+      }
+
       const streamDest = ctx.createMediaStreamDestination();
       const audioSource = ctx.createBufferSource();
       audioSource.buffer = audioToMux;
@@ -1705,25 +2076,42 @@ export default function App() {
       };
 
       const exportDuration = Math.max(
-        4,
-        Math.min(durationSecondsRef.current, audioToMux.duration + 0.5)
+        2,
+        Math.min(durationSecondsRef.current, audioToMux.duration)
       );
 
+      // Ensure video element finishes seeking to t=0.000s BEFORE starting MediaRecorder and audioSource!
       if (sourceType === 'upload' && videoRef.current) {
-        videoRef.current.currentTime = 0;
-        await videoRef.current.play().catch(() => {});
+        const vid = videoRef.current;
+        vid.playbackRate = 1.0;
+        vid.pause();
+        if (Math.abs(vid.currentTime) > 0.01) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              vid.removeEventListener('seeked', finish);
+              resolve();
+            };
+            vid.addEventListener('seeked', finish, { once: true });
+            setTimeout(finish, 500);
+            vid.currentTime = 0;
+          });
+        }
+        await vid.play().catch(() => {});
       }
 
       await new Promise<void>((resolve) => {
         recorder.onstop = () => resolve();
+        const exportStartCtxTime = ctx.currentTime;
         recorder.start(200);
-        audioSource.start(0);
+        audioSource.start(0, 0);
 
-        const startWall = performance.now();
         let lastExportUiUpdate = 0;
         const stepFrame = () => {
           const now = performance.now();
-          const elapsed = (now - startWall) / 1000;
+          const elapsed = Math.max(0, ctx.currentTime - exportStartCtxTime);
           if (elapsed >= exportDuration) {
             try {
               audioSource.stop();
@@ -1770,7 +2158,7 @@ export default function App() {
             setCurrentTime(elapsed);
             const pct = Math.min(99, Math.round((elapsed / exportDuration) * 100));
             setStatusBanner(
-              `Muxing Hindi Dubbed Video (.webm): ${pct}% (${elapsed.toFixed(1)}s / ${exportDuration.toFixed(1)}s)...`
+              `Muxing Hindi Dubbed Video (.${fileExtension}): ${pct}% (${elapsed.toFixed(1)}s / ${exportDuration.toFixed(1)}s)...`
             );
           }
           requestAnimationFrame(stepFrame);
@@ -2144,22 +2532,21 @@ export default function App() {
               onChangeGlobalVoice={(vid) => {
                 setGlobalVoiceId(vid);
                 const isNewVoiceFemale = ['Kore', 'Zephyr'].includes(vid);
+                const newGender: 'male' | 'female' = isNewVoiceFemale ? 'female' : 'male';
                 setSegments((prev) => {
-                  const distinctSpeakers = new Set(prev.map((s) => s.speaker));
-                  if (distinctSpeakers.size <= 1) {
+                  if (prev.length === 0) return prev;
+                  const distinctSpeakers = Array.from(new Set(prev.map((s) => s.speaker)));
+                  if (distinctSpeakers.length <= 1) {
                     return prev.map((s) => ({
                       ...s,
                       voiceId: vid,
-                      gender: isNewVoiceFemale ? 'female' : 'male',
+                      gender: newGender,
                     }));
                   }
+                  const leadSpeaker = distinctSpeakers[0];
                   return prev.map((s) => {
-                    const segGender = s.gender || inferCharacterGender(s.speaker, s.englishText);
-                    if (
-                      (isNewVoiceFemale && segGender === 'female') ||
-                      (!isNewVoiceFemale && segGender === 'male')
-                    ) {
-                      return { ...s, voiceId: vid };
+                    if (s.speaker === leadSpeaker || s.gender === newGender) {
+                      return { ...s, voiceId: vid, gender: newGender };
                     }
                     return s;
                   });
@@ -2169,6 +2556,7 @@ export default function App() {
                 runStage3TranslateHindi(segments, styleOverride, dialectOverride)
               }
               onSynthesizeAllVoices={() => runStage4To6VoiceAndMix(segments)}
+              onAutoResolveUncertainGenders={handleAutoResolveUncertainGenders}
               onUpdateSegment={(id, patch) => {
                 setSegments((prev) => {
                   const target = prev.find((s) => s.id === id);

@@ -26,6 +26,9 @@ import {
   GlobalSourceLanguage,
   INDIAN_VOCAL_DIALECTS,
   IndianVocalDialect,
+  KOKORO_VOICE_BY_PERSONA,
+  KokoroVoiceId,
+  SpeakerGender,
   VOICE_PERSONAS,
 } from '../types/dubbing';
 import { countSyllables, formatTimecode } from '../utils/audioEngine';
@@ -52,6 +55,7 @@ interface ScriptStudioProps {
   onAddSegment: () => void;
   onDeleteSegment: (id: string) => void;
   onSeekToSegment: (startTime: number) => void;
+  onAutoResolveUncertainGenders?: () => void;
 }
 
 const STYLE_TABS: Array<{ id: AdaptationStyle; label: string }> = [
@@ -128,6 +132,7 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
   onAddSegment,
   onDeleteSegment,
   onSeekToSegment,
+  onAutoResolveUncertainGenders,
 }) => {
   const [auditioningVoiceId, setAuditioningVoiceId] = useState<string | null>(null);
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -137,8 +142,10 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
       string,
       {
         speaker: string;
-        gender: 'male' | 'female';
+        gender: SpeakerGender;
         voiceId: GeminiVoiceId;
+        kokoroVoiceId: KokoroVoiceId;
+        estimatedPitchHz?: number;
         count: number;
         duration: number;
       }
@@ -151,11 +158,19 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
       if (existing) {
         existing.count += 1;
         existing.duration += dur;
+        if (!existing.estimatedPitchHz && seg.estimatedPitchHz) {
+          existing.estimatedPitchHz = seg.estimatedPitchHz;
+        }
       } else {
+        const gen: SpeakerGender = seg.gender || 'uncertain';
+        const vId: GeminiVoiceId =
+          seg.voiceId || (gen === 'female' ? 'Kore' : 'Charon');
         map.set(spk.toLowerCase(), {
           speaker: spk,
-          gender: seg.gender || 'male',
-          voiceId: seg.voiceId || (seg.gender === 'female' ? 'Kore' : 'Charon'),
+          gender: gen,
+          voiceId: vId,
+          kokoroVoiceId: seg.kokoroVoiceId || KOKORO_VOICE_BY_PERSONA[vId],
+          estimatedPitchHz: seg.estimatedPitchHz,
           count: 1,
           duration: dur,
         });
@@ -166,7 +181,12 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
 
   const handleUpdateCharacterGlobally = (
     originalSpeaker: string,
-    patch: { voiceId?: GeminiVoiceId; gender?: 'male' | 'female'; newSpeaker?: string }
+    patch: {
+      voiceId?: GeminiVoiceId;
+      gender?: SpeakerGender;
+      kokoroVoiceId?: KokoroVoiceId;
+      newSpeaker?: string;
+    }
   ) => {
     const target = originalSpeaker.trim().toLowerCase();
     for (const s of segments) {
@@ -174,6 +194,7 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
         onUpdateSegment(s.id, {
           ...(patch.voiceId ? { voiceId: patch.voiceId } : {}),
           ...(patch.gender ? { gender: patch.gender } : {}),
+          ...(patch.kokoroVoiceId ? { kokoroVoiceId: patch.kokoroVoiceId } : {}),
           ...(patch.newSpeaker ? { speaker: patch.newSpeaker } : {}),
         });
       }
@@ -293,22 +314,79 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
           </div>
         </div>
 
-        {/* Indian Human Voice Artist Selector */}
-        <div className="md:col-span-4">
-          <label className="block text-[10px] text-slate-500 dark:text-slate-400">
-            Realistic Indian Human Voice Artist
-          </label>
+        {/* Indian Human Voice Artist Selector (Male & Female) */}
+        <div className="md:col-span-4 space-y-1">
+          <div className="flex items-center justify-between gap-1.5">
+            <label className="block text-[10px] text-slate-500 dark:text-slate-400">
+              Indian Human Voice (Male & Female)
+            </label>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onChangeGlobalVoice('Charon')}
+                className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border transition-colors ${
+                  ['Charon', 'Fenrir', 'Puck'].includes(globalVoiceId)
+                    ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/40'
+                    : 'bg-white dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-slate-800 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                👨 Male
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeGlobalVoice('Kore')}
+                className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border transition-colors ${
+                  ['Kore', 'Zephyr'].includes(globalVoiceId)
+                    ? 'bg-pink-500/15 text-pink-600 dark:text-pink-400 border-pink-500/40'
+                    : 'bg-white dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-slate-800 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                👩 Female
+              </button>
+              <button
+                type="button"
+                onClick={() => playVoiceAudition(globalVoiceId)}
+                title="Audition selected Male or Female voice"
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border transition-colors ${
+                  auditioningVoiceId === globalVoiceId
+                    ? 'bg-amber-500 text-slate-950 border-amber-500 animate-pulse'
+                    : 'bg-white dark:bg-slate-900 text-amber-600 dark:text-amber-400 border-slate-200 dark:border-slate-800 hover:bg-amber-500/10'
+                }`}
+              >
+                {auditioningVoiceId === globalVoiceId ? (
+                  <>
+                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <span>Stop</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-2.5 h-2.5 fill-current" />
+                    <span>Test Voice</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
           <select
             aria-label="Lead Indian Human Voice Persona"
             value={globalVoiceId}
             onChange={(e) => onChangeGlobalVoice(e.target.value as GeminiVoiceId)}
             className="w-full px-2 py-1 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
           >
-            {VOICE_PERSONAS.map((vp) => (
-              <option key={vp.id} value={vp.id}>
-                {vp.hindiName} — {vp.archetype}
-              </option>
-            ))}
+            <optgroup label="👨 Male Indian Voices (hm_omega · hm_psi)">
+              {VOICE_PERSONAS.filter((vp) => vp.gender === 'male').map((vp) => (
+                <option key={vp.id} value={vp.id}>
+                  👨 {vp.hindiName} — {vp.archetype}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="👩 Female Indian Voices (hf_alpha · hf_beta)">
+              {VOICE_PERSONAS.filter((vp) => vp.gender === 'female').map((vp) => (
+                <option key={vp.id} value={vp.id}>
+                  👩 {vp.hindiName} — {vp.archetype}
+                </option>
+              ))}
+            </optgroup>
           </select>
         </div>
 
@@ -345,9 +423,22 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
                 Character Voice Casting & Audition Deck ({uniqueCharacters.length} Distinct Characters)
               </span>
             </div>
-            <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
-              <Lock className="w-3.5 h-3.5" />
-              <span>Voice Identity 100% Locked Across Full Video</span>
+            <div className="flex items-center gap-3">
+              {uniqueCharacters.some((c) => c.gender === 'uncertain') && onAutoResolveUncertainGenders && (
+                <button
+                  type="button"
+                  onClick={onAutoResolveUncertainGenders}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg shadow-xs transition-colors"
+                  title="Automatically assign valid Male/Female Kokoro voice to uncertain gender cues based on pitch"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  Auto-Resolve Uncertain Genders
+                </button>
+              )}
+              <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                <Lock className="w-3.5 h-3.5" />
+                <span>Per-Speaker Gender & Kokoro Voice ID Locked Across Video</span>
+              </div>
             </div>
           </div>
 
@@ -361,15 +452,27 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
                   className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs flex flex-col justify-between gap-2"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
                       <span className="text-sm">
-                        {char.gender === 'female' ? '👩' : '👨'}
+                        {char.gender === 'female' ? '👩' : char.gender === 'male' ? '👨' : '⚠️'}
                       </span>
                       <span className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
                         {char.speaker}
                       </span>
+                      <span
+                        className={`px-1.5 py-0.5 text-[10px] font-mono rounded ${
+                          char.gender === 'female'
+                            ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                            : char.gender === 'male'
+                            ? 'bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {char.gender === 'uncertain' ? 'Uncertain' : char.kokoroVoiceId}
+                        {char.estimatedPitchHz ? ` · ${char.estimatedPitchHz}Hz` : ''}
+                      </span>
                     </div>
-                    <span className="px-1.5 py-0.5 text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 rounded">
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 rounded shrink-0">
                       {char.count} cues · {char.duration.toFixed(1)}s
                     </span>
                   </div>
@@ -384,20 +487,21 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
                         const p = VOICE_PERSONAS.find((vp) => vp.id === newV);
                         handleUpdateCharacterGlobally(char.speaker, {
                           voiceId: newV,
-                          gender: p?.gender || char.gender,
+                          gender: p?.gender || 'female',
+                          kokoroVoiceId: KOKORO_VOICE_BY_PERSONA[newV],
                         });
                       }}
                       className="flex-1 px-2 py-1 text-xs font-medium bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-amber-500"
                     >
-                      <optgroup label="👨 Male Character Voices">
-                        {VOICE_PERSONAS.filter((v) => v.gender === 'male').map((v) => (
+                      <optgroup label="👩 Female Character Voices (hf_alpha · hf_beta)">
+                        {VOICE_PERSONAS.filter((v) => v.gender === 'female').map((v) => (
                           <option key={v.id} value={v.id}>
                             {v.hindiName} ({v.archetype})
                           </option>
                         ))}
                       </optgroup>
-                      <optgroup label="👩 Female Character Voices">
-                        {VOICE_PERSONAS.filter((v) => v.gender === 'female').map((v) => (
+                      <optgroup label="👨 Male Character Voices (hm_omega · hm_psi)">
+                        {VOICE_PERSONAS.filter((v) => v.gender === 'male').map((v) => (
                           <option key={v.id} value={v.id}>
                             {v.hindiName} ({v.archetype})
                           </option>
@@ -494,6 +598,9 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
             const hinSyl = seg.hindiSyllables || countSyllables(seg.hindiDevanagari || seg.hinglishRoman);
             const syllableRatio = engSyl > 0 ? hinSyl / engSyl : 1;
             const isPacingTight = syllableRatio >= 0.72 && syllableRatio <= 1.28;
+            const segKokoroVoice =
+              seg.kokoroVoiceId ||
+              (seg.gender === 'uncertain' ? undefined : KOKORO_VOICE_BY_PERSONA[seg.voiceId]);
 
             return (
               <div
@@ -504,7 +611,7 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
                     : 'hover:bg-slate-50/70 dark:hover:bg-slate-950/40'
                 }`}
               >
-                {/* Row Top Metadata Bar (Character Name, Gender Toggle, Timecode, Syllables) */}
+                {/* Row Top Metadata Bar (Character Name, Gender Toggle, Kokoro Voice Badge, Timecode, Syllables) */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                     <button
@@ -524,28 +631,38 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
                         type="text"
                         value={seg.speaker}
                         onChange={(e) => onUpdateSegment(seg.id, { speaker: e.target.value })}
-                        className="w-24 sm:w-28 px-1.5 py-0.5 text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-amber-500"
+                        className="w-28 sm:w-32 px-1.5 py-0.5 text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-amber-500"
                         title="Character / Speaker Name"
                         placeholder="Character"
                       />
                       <button
                         type="button"
                         onClick={() => {
-                          const nextGender = (seg.gender || 'male') === 'male' ? 'female' : 'male';
-                          const nextVoice = nextGender === 'female' ? 'Kore' : 'Charon';
+                          const nextGender: 'male' | 'female' =
+                            seg.gender === 'female' ? 'male' : 'female';
+                          const nextVoice: GeminiVoiceId =
+                            nextGender === 'female' ? 'Kore' : 'Charon';
                           onUpdateSegment(seg.id, {
                             gender: nextGender,
                             voiceId: nextVoice,
+                            kokoroVoiceId: KOKORO_VOICE_BY_PERSONA[nextVoice],
                           });
                         }}
                         className={`px-1.5 py-0.5 text-[11px] font-semibold rounded border transition-colors flex items-center gap-1 ${
-                          (seg.gender || 'male') === 'female'
+                          seg.gender === 'female'
                             ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/25'
-                            : 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/25'
+                            : seg.gender === 'male'
+                            ? 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/25'
+                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/40'
                         }`}
-                        title="Click to toggle character gender (Male / Female)"
+                        title="Click to set or toggle character gender (Female / Male)"
                       >
-                        {(seg.gender || 'male') === 'female' ? '👩 Female' : '👨 Male'}
+                        {seg.gender === 'female'
+                          ? `👩 Female (${segKokoroVoice || 'hf_alpha'})`
+                          : seg.gender === 'male'
+                          ? `👨 Male (${segKokoroVoice || 'hm_omega'})`
+                          : '⚠️ Uncertain Gender (Click to Set)'}
+                        {seg.estimatedPitchHz ? ` · ${seg.estimatedPitchHz}Hz` : ''}
                       </button>
                     </div>
 
@@ -564,6 +681,27 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
                       )}
                       {hinSyl} HI / {engSyl} Src syllables
                     </span>
+
+                    {typeof seg.rawAudioDuration === 'number' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          title={seg.timingFitMessage || 'Lip-Sync Window Fit'}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono ${
+                            seg.timingFitStatus === 'overflow_warn'
+                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
+                              : seg.timingFitStatus === 'time_stretched'
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30'
+                              : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                          }`}
+                        >
+                          Lip-Sync: Orig {(seg.originalDuration ?? windowDuration).toFixed(2)}s | Raw{' '}
+                          {seg.rawAudioDuration.toFixed(2)}s → Fit{' '}
+                          {(seg.fittedAudioDuration ?? seg.rawAudioDuration).toFixed(2)}s (
+                          {(seg.timeStretchRatio ?? 1.0).toFixed(2)}x WSOLA)
+                        </span>
+                      </>
+                    )}
                   </div>
 
                   {/* Per-Segment Action Controls */}
@@ -576,20 +714,21 @@ export const ScriptStudio: React.FC<ScriptStudioProps> = ({
                         const persona = VOICE_PERSONAS.find((p) => p.id === newVoice);
                         onUpdateSegment(seg.id, {
                           voiceId: newVoice,
-                          gender: persona?.gender || seg.gender,
+                          gender: persona?.gender || 'female',
+                          kokoroVoiceId: KOKORO_VOICE_BY_PERSONA[newVoice],
                         });
                       }}
                       className="px-2 py-1 text-xs font-medium bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-slate-800 dark:text-slate-200 focus:outline-none focus:border-amber-500"
                     >
-                      <optgroup label="👨 Male Character Voices">
-                        {VOICE_PERSONAS.filter((v) => v.gender === 'male').map((v) => (
+                      <optgroup label="👩 Female Character Voices (hf_alpha · hf_beta)">
+                        {VOICE_PERSONAS.filter((v) => v.gender === 'female').map((v) => (
                           <option key={v.id} value={v.id}>
                             {v.hindiName}
                           </option>
                         ))}
                       </optgroup>
-                      <optgroup label="👩 Female Character Voices">
-                        {VOICE_PERSONAS.filter((v) => v.gender === 'female').map((v) => (
+                      <optgroup label="👨 Male Character Voices (hm_omega · hm_psi)">
+                        {VOICE_PERSONAS.filter((v) => v.gender === 'male').map((v) => (
                           <option key={v.id} value={v.id}>
                             {v.hindiName}
                           </option>

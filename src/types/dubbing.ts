@@ -5,6 +5,17 @@ export type AdaptationStyle =
   | 'poetic_hindustani';
 
 export type VoicePersonaId = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+export type GeminiVoiceId = VoicePersonaId;
+export type KokoroVoiceId = 'hf_alpha' | 'hf_beta' | 'hm_omega' | 'hm_psi';
+export type SpeakerGender = 'male' | 'female' | 'uncertain';
+
+export const KOKORO_VOICE_BY_PERSONA: Record<VoicePersonaId, KokoroVoiceId> = {
+  Kore: 'hf_alpha',
+  Zephyr: 'hf_beta',
+  Charon: 'hm_omega',
+  Fenrir: 'hm_psi',
+  Puck: 'hm_omega',
+};
 
 export type PipelineStageNumber = 1 | 2 | 3 | 4 | 5 | 6;
 
@@ -48,6 +59,7 @@ export interface IndianDialectOption {
 
 export interface VoicePersona {
   id: VoicePersonaId;
+  kokoroVoiceId: KokoroVoiceId;
   gender: 'male' | 'female';
   hindiName: string;
   archetype: string;
@@ -63,7 +75,11 @@ export interface DubbingSegment {
   startTime: number;
   endTime: number;
   speaker: string;
-  gender?: 'male' | 'female';
+  gender?: SpeakerGender;
+  estimatedPitchHz?: number;
+  genderConfidence?: number;
+  genderUncertaintyReason?: string;
+  kokoroVoiceId?: KokoroVoiceId;
   detectedLanguage?: string;
   englishText: string; // Holds original global language transcript (with English gloss if non-English)
   hindiDevanagari: string;
@@ -76,7 +92,14 @@ export interface DubbingSegment {
   hindiSyllables: number;
   generatedWavBase64?: string;
   generatedMimeType?: string;
+  originalStartTime?: number;
+  originalEndTime?: number;
+  originalDuration?: number;
   rawAudioDuration?: number;
+  fittedAudioDuration?: number;
+  timeStretchRatio?: number;
+  timingFitStatus?: 'exact_fit' | 'time_stretched' | 'overflow_warn';
+  timingFitMessage?: string;
   playbackRate: number;
   isSynthesizing?: boolean;
   isTranslating?: boolean;
@@ -199,8 +222,9 @@ export const INDIAN_VOCAL_DIALECTS: IndianDialectOption[] = [
 export const VOICE_PERSONAS: VoicePersona[] = [
   {
     id: 'Charon',
+    kokoroVoiceId: 'hm_omega',
     gender: 'male',
-    hindiName: 'Kabir (कबीर — मेल लीड)',
+    hindiName: 'Kabir (कबीर — मेल लीड · hm_omega)',
     archetype: 'Deep Indian Cinema Baritone (Male Lead)',
     timbre: 'Resonant · Warm Chest Tone · Lead Actor',
     recommendedFor: 'Hollywood/K-Drama male leads, trailers, intense OTT drama',
@@ -209,8 +233,9 @@ export const VOICE_PERSONAS: VoicePersona[] = [
   },
   {
     id: 'Fenrir',
+    kokoroVoiceId: 'hm_psi',
     gender: 'male',
-    hindiName: 'Vikram (विक्रम — एक्शन मेल)',
+    hindiName: 'Vikram (विक्रम — एक्शन मेल · hm_psi)',
     archetype: 'Gritty OTT & Action Heavyweight (Male)',
     timbre: 'Raw · Husky · Intense Thriller Realism',
     recommendedFor: 'Spanish/Korean crime thrillers, anime villains, action epics',
@@ -219,8 +244,9 @@ export const VOICE_PERSONAS: VoicePersona[] = [
   },
   {
     id: 'Puck',
+    kokoroVoiceId: 'hm_omega',
     gender: 'male',
-    hindiName: 'Rohan (रोहन — यंग मेल)',
+    hindiName: 'Rohan (रोहन — यंग मेल · hm_omega)',
     archetype: 'Realistic Urban Indian Youth / Creator (Male)',
     timbre: 'Spontaneous · Relatable · Conversational Hinglish',
     recommendedFor: 'YouTube creators, anime dubs, modern youth characters',
@@ -229,8 +255,9 @@ export const VOICE_PERSONAS: VoicePersona[] = [
   },
   {
     id: 'Kore',
+    kokoroVoiceId: 'hf_alpha',
     gender: 'female',
-    hindiName: 'Arya (आर्या — फीमेल लीड)',
+    hindiName: 'Arya (आर्या — फीमेल लीड · hf_alpha)',
     archetype: 'Expressive Indian Female Lead (Heroine)',
     timbre: 'Soulful · Natural Breath · Cinema & K-Drama Heroine',
     recommendedFor: 'Global cinema female leads, emotional dialogues, storytelling',
@@ -239,8 +266,9 @@ export const VOICE_PERSONAS: VoicePersona[] = [
   },
   {
     id: 'Zephyr',
+    kokoroVoiceId: 'hf_beta',
     gender: 'female',
-    hindiName: 'Meera (मीरा — फीमेल नैरेटर)',
+    hindiName: 'Meera (मीरा — फीमेल नैरेटर · hf_beta)',
     archetype: 'Warm Indian Documentary & Storyteller (Female)',
     timbre: 'Soothing · Articulate · Literary Hindustani',
     recommendedFor: 'Global documentaries, cultural films, calm narration',

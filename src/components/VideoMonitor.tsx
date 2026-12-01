@@ -135,7 +135,7 @@ export const VideoMonitor: React.FC<VideoMonitorProps> = ({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    // When playing or exporting an uploaded video with lipSyncOverlay disabled, never clear canvasRef (used by .webm video export stream)
+    // When playing or exporting an uploaded video with lipSyncOverlay disabled, never clear canvasRef (used by video export stream)
     if (sourceType === 'upload' && !lipSyncOverlayEnabled) return;
 
     const ctx = canvas.getContext('2d');
@@ -146,6 +146,9 @@ export const VideoMonitor: React.FC<VideoMonitorProps> = ({
     ctx.clearRect(0, 0, w, h);
 
     if (sourceType === 'upload' && videoRef.current && uploadedVideoUrl) {
+      if (videoRef.current.readyState >= 2) {
+        ctx.drawImage(videoRef.current, 0, 0, w, h);
+      }
       const cx = w * mouthAnchor.x;
       const cy = h * mouthAnchor.y;
       ctx.save();

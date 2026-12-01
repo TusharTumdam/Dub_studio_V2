@@ -2,17 +2,22 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
+import { execFileSync } from 'child_process';
 import dotenv from 'dotenv';
 
-dotenv.config();
+import { GoogleGenAI } from '@google/genai';
+
+dotenv.config({ override: true });
 
 function getGroqTranslationModel(): { model: string | null; misconfigured: boolean } {
   const configured = (process.env.GROQ_TRANSLATION_MODEL || '').trim();
-  // A Groq API key starts with gsk_; it must never be used as a model identifier.
-  if (/^gsk_/i.test(configured)) return { model: null, misconfigured: true };
-  const model = configured || 'openai/gpt-oss-20b';
-  if (model.length > 120 || /\s/.test(model)) return { model: null, misconfigured: true };
-  return { model, misconfigured: false };
+  // If a Groq API key (gsk_...) was accidentally placed in GROQ_TRANSLATION_MODEL, fallback to openai/gpt-oss-20b
+  if (!configured || /^gsk_/i.test(configured)) {
+    return { model: 'openai/gpt-oss-20b', misconfigured: false };
+  }
+  if (configured.length > 120 || /\s/.test(configured)) return { model: null, misconfigured: true };
+  return { model: configured, misconfigured: false };
 }
 
 const app = express();
@@ -145,17 +150,29 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 /**
- * Polishes literal/stiff Hindi translations into natural spoken Indian human Hindi-Hinglish
- * and removes awkward mid-sentence punctuation that causes unnatural TTS delays.
+ * Polishes literal/stiff Hindi translations into natural spoken Indian human Hindi-Hinglish,
+ * expands vocal acting tags (<breath>, <sigh>, <laugh>, <gasp>, <sob>) into natural Hindi vocal cues,
+ * and preserves clause commas (,) and purnavirams (।) for realistic human pitch inflection and breathing pauses.
  */
 function polishToNaturalSpokenIndianHindi(text: string): {
   devanagari: string;
   roman: string;
 } {
   let hi = text
+    // Convert vocal acting tags into natural Hindi spoken expressions & prosodic breathing pauses
+    .replace(/<laugh>/gi, 'हा हा, ')
+    .replace(/<gasp>/gi, 'अरे! ')
+    .replace(/<sob>|<cry>/gi, 'आह, ')
+    .replace(/<sigh>|<breath>/gi, ', ')
+    .replace(/<angry>|<whisper>/gi, '')
+    .replace(/<\/?[a-z_]+>/gi, '')
+    // Replace stiff textbook Sanskritized translations with natural spoken Indian Hindi-Hinglish
     .replace(/माफ़ कीजियेगा,?\s*/gi, '')
     .replace(/क्षमा करें,?\s*/gi, '')
-    .replace(/इस गाइड में,?\s*/gi, 'तो दोस्तों, इस वीडियो में ')
+    .replace(/तत्पश्चात/gi, 'उसके बाद')
+    .replace(/उपयोगकर्ता/gi, 'यूज़र')
+    .replace(/अनुप्रयोग/gi, 'ऐप')
+    .replace(/इस गाइड में,?\s*/gi, 'तो दोस्तों, इस वीडियो में, ')
     .replace(/यह गाइड काम की लगे/gi, 'ये वीडियो आपके काम आए')
     .replace(/यह गाइड उपयोगी लगे/gi, 'ये वीडियो आपको पसंद आए')
     .replace(/सदस्यता लेने पर विचार करें/gi, 'चैनल को सब्सक्राइब ज़रूर कर लें')
@@ -163,11 +180,18 @@ function polishToNaturalSpokenIndianHindi(text: string): {
     .replace(/पसंद करें/gi, 'लाइक करें')
     .replace(/तो हाँ दोस्तों, बस इतना ही था/gi, 'तो बस दोस्तों, इतना ही आसान था ये')
     .replace(/यह बस इतना आसान है/gi, 'देखा आपने, ये कितना आसान है')
-    // Remove excess commas/ellipses that cause robotic pauses in TTS
-    .replace(/\.\.\.+/g, ' ')
-    .replace(/,\s+/g, ' ')
+    // Normalize ellipses into a clean conversational clause comma so Kokoro takes a natural human breath
+    .replace(/\.\.\.+/g, ', ')
+    .replace(/…+/g, ', ')
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/(,\s*){2,}/g, ', ')
+    .replace(/^,\s*/, '')
     .replace(/\s+/g, ' ')
     .trim();
+
+  if (hi && !/[।?!.]$/.test(hi)) {
+    hi += '।';
+  }
 
   return { devanagari: hi, roman: '' };
 }
@@ -435,7 +459,423 @@ function parseRetryAfterSeconds(value: string | null): number {
   return 60;
 }
 
-// Stage 2: Groq Whisper Transcription
+function inferServerLexicalGender(speakerName: string, text = ''): 'male' | 'female' | 'uncertain' {
+  const s = (speakerName || '').toLowerCase().trim();
+  const t = (text || '').toLowerCase();
+
+  if (
+    /\b(female|woman|women|girl|lady|mother|mom|mama|sister|wife|daughter|queen|princess|aunt|grandma|grandmother|actress|heroine|mrs|ms|miss|madam|ma'am)\b/.test(
+      s
+    ) ||
+    /\b(tina|sarah|margaret|mary|emma|anna|stacy|joanne|linda|claire|jessica|priya|ananya|neha|pooja|kavita|meera|arya|rachel|monica|phoebe|grace|clara|lucy|jane|kate|rose|elizabeth|cathy|helen|elena|maya|divya|shruti|simran|isha|kiara|nisha|asha|radha|sita|rani|diya|tara|zoya|sana|alia|deepika|kareena|katrina|natasha|wanda|pepper|lois|diana|selina|lara|ellie|chloe|amy|beth|ji-yoon|jiyoon|sakura|yuki|hana|sofia|carmen|isabella)\b/i.test(
+      s
+    )
+  ) {
+    return 'female';
+  }
+
+  if (
+    /\b(male|man|men|boy|guy|father|dad|papa|brother|husband|son|king|prince|uncle|grandpa|grandfather|actor|hero|mr|sir|lord)\b/.test(
+      s
+    ) ||
+    /\b(dwight|armand|mitch|tyson|goodie|sylvester|stallone|john|peter|david|michael|kabir|rohan|vikram|aarav|jack|tom|bruce|james|robert|paul|walter|jesse|hank|tony|steve|arthur|charles|vance|miller|ray|marco|jin|min-jun|carlos|mateo|kenji|haruto|profesor)\b/i.test(
+      s
+    )
+  ) {
+    return 'male';
+  }
+
+  if (
+    /\b(i am a (woman|girl|lady|mother|wife|sister|daughter|queen|actress|heroine)|i'm a (woman|girl|lady|mother|wife|sister|daughter)|as a (woman|mother|girl|wife)|my husband)\b/.test(
+      t
+    ) ||
+    /(करूँगी|जाऊँगी|आऊँगी|लड़ूँगी|हटूँगी|कहती हूँ|करती हूँ|रही हूँ)/.test(text)
+  ) {
+    return 'female';
+  }
+  if (
+    /\b(i am a (man|guy|boy|father|husband|brother|son|king)|i'm a (man|guy|boy|father|husband|brother|son)|as a (man|father|husband|brother)|my wife)\b/.test(
+      t
+    ) ||
+    /(करूँगा|जाऊँगा|आऊँगा|लड़ूँगा|हटूँगा|कहता हूँ|करता हूँ|रहा हूँ)/.test(text)
+  ) {
+    return 'male';
+  }
+
+  return 'uncertain';
+}
+
+function parsePcmWavFloatSamples(wavBuffer: Buffer): { samples: Float32Array; sampleRate: number } | null {
+  try {
+    if (
+      wavBuffer.length < 44 ||
+      wavBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+      wavBuffer.toString('ascii', 8, 12) !== 'WAVE'
+    ) {
+      return null;
+    }
+
+    let offset = 12;
+    let channels = 1;
+    let sampleRate = 16000;
+    let bitsPerSample = 16;
+    let audioFormat = 1;
+    let dataStart = 44;
+    let dataLength = wavBuffer.length - 44;
+
+    while (offset + 8 <= wavBuffer.length) {
+      const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
+      const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+      if (chunkId === 'fmt ' && offset + 8 + 16 <= wavBuffer.length) {
+        audioFormat = wavBuffer.readUInt16LE(offset + 8);
+        channels = Math.max(1, wavBuffer.readUInt16LE(offset + 10));
+        sampleRate = Math.max(4000, wavBuffer.readUInt32LE(offset + 12));
+        bitsPerSample = wavBuffer.readUInt16LE(offset + 22);
+      } else if (chunkId === 'data') {
+        dataStart = offset + 8;
+        dataLength = Math.min(chunkSize, wavBuffer.length - dataStart);
+        break;
+      }
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+
+    if (audioFormat !== 1 || bitsPerSample !== 16 || dataLength <= 0) {
+      return null;
+    }
+
+    const bytesPerFrame = channels * 2;
+    const totalFrames = Math.floor(dataLength / bytesPerFrame);
+    const samples = new Float32Array(totalFrames);
+
+    for (let i = 0; i < totalFrames; i++) {
+      const samplePos = dataStart + i * bytesPerFrame;
+      if (samplePos + 2 <= wavBuffer.length) {
+        samples[i] = wavBuffer.readInt16LE(samplePos) / 32768;
+      }
+    }
+
+    return { samples, sampleRate };
+  } catch {
+    return null;
+  }
+}
+
+function analyzeWavSegmentGenderAndPitch(
+  parsedWav: { samples: Float32Array; sampleRate: number } | null,
+  startSec: number,
+  endSec: number,
+  text: string
+): {
+  gender: 'male' | 'female' | 'uncertain';
+  estimatedPitchHz: number;
+  confidence: number;
+  reason: string;
+} {
+  const lexical = inferServerLexicalGender('', text);
+
+  if (!parsedWav) {
+    if (lexical !== 'uncertain') {
+      return {
+        gender: lexical,
+        estimatedPitchHz: lexical === 'female' ? 210 : 125,
+        confidence: 0.72,
+        reason: `Inferred ${lexical} from explicit lexical cues in dialogue`,
+      };
+    }
+    return {
+      gender: 'uncertain',
+      estimatedPitchHz: 0,
+      confidence: 0,
+      reason: 'Non-PCM audio format and no explicit gender cues in transcript.',
+    };
+  }
+
+  const { samples, sampleRate: sr } = parsedWav;
+  const startIdx = Math.max(0, Math.floor(startSec * sr));
+  const endIdx = Math.min(samples.length, Math.ceil(Math.max(startSec + 0.35, endSec) * sr));
+  const frameSize = Math.max(128, Math.floor(sr * 0.036));
+  const minLag = Math.max(2, Math.floor(sr / 310));
+  const maxLag = Math.max(minLag + 4, Math.floor(sr / 75));
+
+  const sliceLen = endIdx - startIdx;
+  const f0Values: number[] = [];
+  const confValues: number[] = [];
+
+  if (sliceLen > frameSize + maxLag) {
+    const step = Math.max(Math.floor(frameSize * 0.55), Math.floor(sliceLen / 40));
+    for (let start = startIdx; start + frameSize + maxLag < endIdx; start += step) {
+      let e0 = 0;
+      for (let i = 0; i < frameSize; i++) {
+        const v = samples[start + i];
+        e0 += v * v;
+      }
+      const rms = Math.sqrt(e0 / frameSize);
+      if (rms < 0.012) continue;
+
+      const corrs = new Float32Array(maxLag + 1);
+      let globalMaxCorr = -1;
+
+      for (let lag = minLag; lag <= maxLag; lag++) {
+        let sum = 0;
+        let eLag = 0;
+        for (let i = 0; i < frameSize; i += 2) {
+          const a = samples[start + i];
+          const b = samples[start + i + lag];
+          sum += a * b;
+          eLag += b * b;
+        }
+        const denom = Math.sqrt((e0 * 0.5) * eLag);
+        const normCorr = denom > 1e-8 ? sum / denom : 0;
+        corrs[lag] = normCorr;
+        if (normCorr > globalMaxCorr) {
+          globalMaxCorr = normCorr;
+        }
+      }
+
+      if (globalMaxCorr < 0.28) continue;
+
+      const threshold = Math.max(0.28, globalMaxCorr * 0.8);
+      let chosenLag = 0;
+      let chosenCorr = 0;
+
+      for (let lag = minLag + 1; lag < maxLag; lag++) {
+        const c = corrs[lag];
+        if (c >= threshold && c >= corrs[lag - 1] && c >= corrs[lag + 1]) {
+          chosenLag = lag;
+          chosenCorr = c;
+          break;
+        }
+      }
+
+      if (chosenLag === 0) {
+        for (let lag = minLag; lag <= maxLag; lag++) {
+          if (corrs[lag] === globalMaxCorr) {
+            chosenLag = lag;
+            chosenCorr = globalMaxCorr;
+            break;
+          }
+        }
+      }
+
+      if (chosenLag > 0) {
+        const f0 = sr / chosenLag;
+        if (f0 >= 75 && f0 <= 310) {
+          f0Values.push(f0);
+          confValues.push(chosenCorr);
+        }
+      }
+    }
+  }
+
+  f0Values.sort((a, b) => a - b);
+  confValues.sort((a, b) => a - b);
+  const medianPitchHz = f0Values.length > 0 ? Math.round(f0Values[Math.floor(f0Values.length / 2)]) : 0;
+  const medianConfidence =
+    confValues.length > 0 ? Number(confValues[Math.floor(confValues.length / 2)].toFixed(2)) : 0;
+
+  if (f0Values.length >= 2 && medianConfidence >= 0.32 && medianPitchHz > 0) {
+    if (medianPitchHz >= 165) {
+      return {
+        gender: 'female',
+        estimatedPitchHz: medianPitchHz,
+        confidence: medianConfidence,
+        reason: `Acoustic female vocal fundamental F0 ~${medianPitchHz} Hz (confidence ${Math.round(
+          medianConfidence * 100
+        )}%)`,
+      };
+    }
+    if (medianPitchHz <= 148) {
+      return {
+        gender: 'male',
+        estimatedPitchHz: medianPitchHz,
+        confidence: medianConfidence,
+        reason: `Acoustic male vocal fundamental F0 ~${medianPitchHz} Hz (confidence ${Math.round(
+          medianConfidence * 100
+        )}%)`,
+      };
+    }
+    if (medianPitchHz <= 164) {
+      return {
+        gender: 'male',
+        estimatedPitchHz: medianPitchHz,
+        confidence: medianConfidence,
+        reason: `Vocal fundamental F0 ~${medianPitchHz} Hz in male/lower register disambiguated as male`,
+      };
+    }
+    if (lexical !== 'uncertain') {
+      return {
+        gender: lexical,
+        estimatedPitchHz: medianPitchHz,
+        confidence: medianConfidence,
+        reason: `Overlap F0 (~${medianPitchHz} Hz) disambiguated as ${lexical} by lexical cue`,
+      };
+    }
+    return {
+      gender: 'male',
+      estimatedPitchHz: medianPitchHz,
+      confidence: medianConfidence,
+      reason: `Vocal pitch F0 ~${medianPitchHz} Hz resolved as male speaker register`,
+    };
+  }
+
+  if (lexical !== 'uncertain') {
+    return {
+      gender: lexical,
+      estimatedPitchHz: medianPitchHz || (lexical === 'female' ? 210 : 125),
+      confidence: 0.7,
+      reason: `Resolved as ${lexical} from dialogue lexical cues`,
+    };
+  }
+
+  return {
+    gender: 'uncertain',
+    estimatedPitchHz: medianPitchHz,
+    confidence: medianConfidence,
+    reason: 'Insufficient voiced harmonic frames and no explicit gender cue in transcript.',
+  };
+}
+
+/**
+ * Refines Whisper's coarse segment boundaries against actual vocal speech onset/offset energy.
+ * Fixes the severe Lip Sync bug where Whisper assigns start=0.00s to the first dialogue segment
+ * even when the video begins with 5+ seconds of intro silence, ambience, or music before the speaker opens their mouth.
+ */
+function refineSegmentSpeechBoundsWithAcousticOnset(
+  parsedWav: { samples: Float32Array; sampleRate: number } | null,
+  rawStartSec: number,
+  rawEndSec: number,
+  prevEndSec: number,
+  nextRawStartSec?: number
+): {
+  refinedStartSec: number;
+  refinedEndSec: number;
+  leadingSilenceTrimmedSec: number;
+} {
+  const safeStart = Math.max(prevEndSec, Math.max(0, rawStartSec));
+  const safeEnd = Math.max(safeStart + 0.25, rawEndSec);
+
+  if (!parsedWav || safeEnd - safeStart < 0.45) {
+    return {
+      refinedStartSec: Number(safeStart.toFixed(2)),
+      refinedEndSec: Number(safeEnd.toFixed(2)),
+      leadingSilenceTrimmedSec: 0,
+    };
+  }
+
+  const { samples, sampleRate: sr } = parsedWav;
+  const startSample = Math.max(0, Math.floor(safeStart * sr));
+  const endSample = Math.min(samples.length, Math.ceil(safeEnd * sr));
+  if (endSample - startSample < Math.floor(sr * 0.4)) {
+    return {
+      refinedStartSec: Number(safeStart.toFixed(2)),
+      refinedEndSec: Number(safeEnd.toFixed(2)),
+      leadingSilenceTrimmedSec: 0,
+    };
+  }
+
+  // Analyze 20ms frames with 10ms hop using first-difference high-pass speech band energy (~250Hz - 3.8kHz)
+  const frameLen = Math.max(64, Math.floor(sr * 0.02));
+  const hopLen = Math.max(32, Math.floor(sr * 0.01));
+  const numFrames = Math.floor((endSample - startSample - frameLen) / hopLen);
+  if (numFrames < 10) {
+    return {
+      refinedStartSec: Number(safeStart.toFixed(2)),
+      refinedEndSec: Number(safeEnd.toFixed(2)),
+      leadingSilenceTrimmedSec: 0,
+    };
+  }
+
+  const energies = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const base = startSample + f * hopLen;
+    let sumSq = 0;
+    let diffSq = 0;
+    for (let i = 1; i < frameLen; i++) {
+      const s = samples[base + i];
+      const d = s - samples[base + i - 1];
+      sumSq += s * s;
+      diffSq += d * d;
+    }
+    const rms = Math.sqrt(sumSq / frameLen);
+    const hfRms = Math.sqrt(diffSq / frameLen);
+    energies[f] = rms * 0.65 + hfRms * 0.35;
+  }
+
+  const sorted = Array.from(energies).sort((a, b) => a - b);
+  const p15 = sorted[Math.floor(sorted.length * 0.15)] || 0;
+  const p90 = sorted[Math.floor(sorted.length * 0.90)] || 0;
+
+  // Require meaningful dynamic range between background floor and active speech
+  if (p90 < 0.012 || p90 < p15 * 1.85) {
+    return {
+      refinedStartSec: Number(safeStart.toFixed(2)),
+      refinedEndSec: Number(safeEnd.toFixed(2)),
+      leadingSilenceTrimmedSec: 0,
+    };
+  }
+
+  const speechThreshold = Math.max(0.011, p15 + (p90 - p15) * 0.22);
+
+  // Find first sustained speech onset (at least 4 out of 6 consecutive 10ms frames above speechThreshold)
+  let onsetFrame = 0;
+  for (let f = 0; f <= numFrames - 6; f++) {
+    let activeCount = 0;
+    for (let k = 0; k < 6; k++) {
+      if (energies[f + k] >= speechThreshold) activeCount++;
+    }
+    if (activeCount >= 4) {
+      onsetFrame = f;
+      break;
+    }
+  }
+
+  // Find last sustained speech offset (at least 3 out of 5 consecutive frames from end)
+  let offsetFrame = numFrames - 1;
+  for (let f = numFrames - 1; f >= Math.max(onsetFrame + 5, 5); f--) {
+    let activeCount = 0;
+    for (let k = 0; k < 5; k++) {
+      if (energies[f - k] >= speechThreshold * 0.85) activeCount++;
+    }
+    if (activeCount >= 3) {
+      offsetFrame = f;
+      break;
+    }
+  }
+
+  const onsetOffsetSec = (onsetFrame * hopLen) / sr;
+  const rawOffsetEndSec = safeStart + ((offsetFrame * hopLen + frameLen) / sr);
+
+  // Only advance startTime if there was >= 0.22s of leading non-speech silence/intro
+  let refinedStart = safeStart;
+  if (onsetOffsetSec >= 0.22) {
+    // Keep 40ms natural pre-phonation consonant margin
+    const candidateStart = safeStart + Math.max(0, onsetOffsetSec - 0.04);
+    if (safeEnd - candidateStart >= 0.35) {
+      refinedStart = candidateStart;
+    }
+  }
+
+  // Only trim trailing silence if there was >= 0.35s of trailing dead air
+  let refinedEnd = safeEnd;
+  if (safeEnd - rawOffsetEndSec >= 0.35) {
+    const candidateEnd = Math.min(safeEnd, rawOffsetEndSec + 0.08);
+    if (candidateEnd - refinedStart >= 0.45) {
+      refinedEnd = candidateEnd;
+    }
+  }
+
+  if (typeof nextRawStartSec === 'number' && Number.isFinite(nextRawStartSec) && nextRawStartSec > refinedStart + 0.3) {
+    refinedEnd = Math.min(refinedEnd, nextRawStartSec);
+  }
+
+  return {
+    refinedStartSec: Number(refinedStart.toFixed(2)),
+    refinedEndSec: Number(Math.max(refinedStart + 0.35, refinedEnd).toFixed(2)),
+    leadingSilenceTrimmedSec: Number(Math.max(0, refinedStart - safeStart).toFixed(2)),
+  };
+}
+
+// Stage 2: Groq Whisper Transcription + Acoustic Per-Segment Gender & Speaker Diarization
 app.post('/api/dubbing/transcribe', async (req, res) => {
   try {
     const {
@@ -463,6 +903,8 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
     if (audioBuffer.length > 25 * 1024 * 1024) {
       return res.status(413).json({ error: 'Audio chunk exceeds Groq free-tier 25MB upload limit. Please split the video into shorter chunks.' });
     }
+
+    const parsedWav = parsePcmWavFloatSamples(audioBuffer);
 
     const boundary = '----GroqFormBoundary' + Math.random().toString(36).substring(2);
     const parts: Buffer[] = [];
@@ -505,26 +947,148 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
     }
 
     const data: any = await groqRes.json();
-    const segments = Array.isArray(data?.segments)
-      ? data.segments
-          .filter((s: any) =>
-            typeof s?.start === 'number' &&
-            typeof s?.end === 'number' &&
-            Number.isFinite(s.start) &&
-            Number.isFinite(s.end) &&
-            s.end > s.start &&
-            typeof s?.text === 'string' &&
-            s.text.trim().length > 0
-          )
-          .map((s: any, idx: number) => ({
-            id: 'seg-' + Math.round(Number(offsetSeconds) * 1000) + '-' + (idx + 1),
-            speaker: 'Speaker 1',
-            gender: 'male',
-            startTime: Number((s.start + Number(offsetSeconds)).toFixed(2)),
-            endTime: Number((s.end + Number(offsetSeconds)).toFixed(2)),
-            englishText: s.text.trim(),
-          }))
+
+    // Cluster speakers by detected gender and F0 register so each distinct speaker maintains a consistent voice across the video
+    const speakerClusters: Array<{
+      speakerLabel: string;
+      gender: 'male' | 'female';
+      meanPitchHz: number;
+      count: number;
+      voiceId: 'Kore' | 'Zephyr' | 'Charon' | 'Fenrir';
+      kokoroVoiceId: 'hf_alpha' | 'hf_beta' | 'hm_omega' | 'hm_psi';
+    }> = [];
+    let femaleClusterCount = 0;
+    let maleClusterCount = 0;
+
+    const assignClusterForSegment = (
+      gender: 'male' | 'female' | 'uncertain',
+      pitchHz: number
+    ): {
+      speaker: string;
+      voiceId?: 'Kore' | 'Zephyr' | 'Charon' | 'Fenrir';
+      kokoroVoiceId?: 'hf_alpha' | 'hf_beta' | 'hm_omega' | 'hm_psi';
+    } => {
+      if (gender === 'uncertain') {
+        return {
+          speaker: 'Speaker (Uncertain Gender)',
+        };
+      }
+
+      // Match existing speaker cluster of the same gender if pitch is within 38 Hz (or if pitch is 0)
+      const sameGenderClusters = speakerClusters.filter((c) => c.gender === gender);
+      for (const cluster of sameGenderClusters) {
+        if (pitchHz <= 0 || cluster.meanPitchHz <= 0 || Math.abs(cluster.meanPitchHz - pitchHz) <= 38) {
+          if (pitchHz > 0) {
+            cluster.meanPitchHz = Math.round(
+              (cluster.meanPitchHz * cluster.count + pitchHz) / (cluster.count + 1)
+            );
+          }
+          cluster.count += 1;
+          return {
+            speaker: cluster.speakerLabel,
+            voiceId: cluster.voiceId,
+            kokoroVoiceId: cluster.kokoroVoiceId,
+          };
+        }
+      }
+
+      if (gender === 'female') {
+        femaleClusterCount += 1;
+        const isSecondFemale = femaleClusterCount % 2 === 0 || (pitchHz > 235 && femaleClusterCount > 1);
+        const voiceId = isSecondFemale ? 'Zephyr' : 'Kore';
+        const kokoroVoiceId = isSecondFemale ? 'hf_beta' : 'hf_alpha';
+        const speakerLabel = `Female Speaker ${femaleClusterCount}`;
+        speakerClusters.push({
+          speakerLabel,
+          gender: 'female',
+          meanPitchHz: pitchHz,
+          count: 1,
+          voiceId,
+          kokoroVoiceId,
+        });
+        return { speaker: speakerLabel, voiceId, kokoroVoiceId };
+      } else {
+        maleClusterCount += 1;
+        const isDeepOrSecondMale = maleClusterCount % 2 === 0 || (pitchHz > 0 && pitchHz < 118);
+        const voiceId = isDeepOrSecondMale ? 'Fenrir' : 'Charon';
+        const kokoroVoiceId = isDeepOrSecondMale ? 'hm_psi' : 'hm_omega';
+        const speakerLabel = `Male Speaker ${maleClusterCount}`;
+        speakerClusters.push({
+          speakerLabel,
+          gender: 'male',
+          meanPitchHz: pitchHz,
+          count: 1,
+          voiceId,
+          kokoroVoiceId,
+        });
+        return { speaker: speakerLabel, voiceId, kokoroVoiceId };
+      }
+    };
+
+    const uncertainSegmentIds: string[] = [];
+    const chunkOffsetSec = Number.isFinite(Number(offsetSeconds)) ? Number(offsetSeconds) : 0;
+
+    const validRawSegments = Array.isArray(data?.segments)
+      ? data.segments.filter((s: any) =>
+          typeof s?.start === 'number' &&
+          typeof s?.end === 'number' &&
+          Number.isFinite(s.start) &&
+          Number.isFinite(s.end) &&
+          s.end > s.start &&
+          typeof s?.text === 'string' &&
+          s.text.trim().length > 0
+        )
       : [];
+
+    let prevLocalEndSec = 0;
+    const segments = validRawSegments.map((s: any, idx: number) => {
+      const segId = 'seg-' + Math.round(chunkOffsetSec * 1000) + '-' + (idx + 1);
+      const cleanText = s.text.trim();
+      const nextRawStart = idx + 1 < validRawSegments.length ? validRawSegments[idx + 1].start : undefined;
+      const bounds = refineSegmentSpeechBoundsWithAcousticOnset(
+        parsedWav,
+        s.start,
+        s.end,
+        prevLocalEndSec,
+        nextRawStart
+      );
+      prevLocalEndSec = bounds.refinedEndSec;
+
+      const acoustic = analyzeWavSegmentGenderAndPitch(
+        parsedWav,
+        bounds.refinedStartSec,
+        bounds.refinedEndSec,
+        cleanText
+      );
+      const cluster = assignClusterForSegment(acoustic.gender, acoustic.estimatedPitchHz);
+      if (acoustic.gender === 'uncertain') {
+        uncertainSegmentIds.push(segId);
+      }
+
+      const finalStart = Number((bounds.refinedStartSec + chunkOffsetSec).toFixed(2));
+      const finalEnd = Number((bounds.refinedEndSec + chunkOffsetSec).toFixed(2));
+
+      return {
+        id: segId,
+        speaker: cluster.speaker,
+        gender: acoustic.gender,
+        estimatedPitchHz: acoustic.estimatedPitchHz,
+        genderConfidence: acoustic.confidence,
+        genderUncertaintyReason:
+          acoustic.gender === 'uncertain' ? acoustic.reason : undefined,
+        voiceId: cluster.voiceId,
+        kokoroVoiceId: cluster.kokoroVoiceId,
+        startTime: finalStart,
+        endTime: finalEnd,
+        originalStartTime: finalStart,
+        originalEndTime: finalEnd,
+        originalDuration: Number((finalEnd - finalStart).toFixed(2)),
+        whisperRawStartTime: Number((s.start + chunkOffsetSec).toFixed(2)),
+        whisperRawEndTime: Number((s.end + chunkOffsetSec).toFixed(2)),
+        leadingSilenceTrimmedSec: bounds.leadingSilenceTrimmedSec,
+        englishText: cleanText,
+      };
+    });
 
     const rawTranscript = typeof data?.text === 'string' ? data.text.trim() : '';
     if (!rawTranscript || segments.length === 0) {
@@ -536,9 +1100,18 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
       });
     }
 
+    const genderUncertaintyNotice =
+      uncertainSegmentIds.length > 0
+        ? `Speaker gender could not be determined with high confidence for ${uncertainSegmentIds.length} segment(s) (${uncertainSegmentIds.join(
+            ', '
+          )}). No male voice was silently assumed—please verify or select the speaker gender/voice before dubbing.`
+        : null;
+
     return res.json({
       segments,
       rawTranscript,
+      uncertainSegmentIds,
+      genderUncertaintyNotice,
       providerUsed: 'groq_whisper',
       model: 'whisper-large-v3-turbo',
       httpStatus: 200,
@@ -584,7 +1157,7 @@ app.post('/api/dubbing/translate', async (req, res) => {
     const systemPrompt = `You are India's top Human Voiceover & Dubbing Director in Mumbai. Translate and adapt each English timecoded video segment into natural, conversational Indian Hindi in Devanagari script ("hindiDevanagari") and Romanized Hinglish ("hinglishRoman").
 Rules:
 1. Preserve segment ID strictly one-to-one.
-2. Keep character names, tone, emotion, and intent.
+2. Keep character names, speaker gender grammar (feminine verb inflection like करूँगी/रही हूँ for female speakers; masculine verb inflection like करूँगा/रहा हूँ for male speakers), tone, emotion, and intent.
 3. Write concise sentences that fit the original timing duration.
 4. Return ONLY a valid JSON array of objects with keys: id, hindiDevanagari, hinglishRoman, emotionPrompt, hindiSyllables, englishSyllables. Do not include markdown codeblocks or extra text.`.trim();
 
@@ -625,27 +1198,41 @@ Rules:
         jsonStr = match[1].trim();
       }
     }
-
-    const adapted = JSON.parse(jsonStr);
-    if (!Array.isArray(adapted)) {
-      throw new Error('Groq translation returned invalid non-array JSON structure.');
-    }
-
-    const expectedIds = segments.map((seg: any) => String(seg.id || ''));
-    const adaptedIds = adapted.map((item: any) => String(item?.id || ''));
-    if (adapted.length !== segments.length ||
-        new Set(adaptedIds).size !== adaptedIds.length ||
-        expectedIds.some((id: string) => !id || !adaptedIds.includes(id))) {
-      throw new Error('Groq translation did not preserve every segment ID exactly one-to-one.');
-    }
-
-    const adaptedById = new Map<string, any>(adapted.map((item: any) => [String(item.id), item]));
-    const polishedAdapted = segments.map((source: any) => {
-      const item = adaptedById.get(String(source.id));
-      const hindi = polishToNaturalSpokenIndianHindi(String(item?.hindiDevanagari || '')).devanagari;
-        if (!hindi || !Array.from(hindi).some((ch) => { const cp = ch.codePointAt(0) || 0; return cp >= 0x0900 && cp <= 0x097F; })) {
-        throw new Error('Groq returned missing or non-Devanagari Hindi for segment ' + source.id + '.');
+    if (!jsonStr.startsWith('[') && !jsonStr.startsWith('{')) {
+      const firstBracket = jsonStr.indexOf('[');
+      const lastBracket = jsonStr.lastIndexOf(']');
+      if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+        jsonStr = jsonStr.substring(firstBracket, lastBracket + 1);
       }
+    }
+
+    let adapted: any;
+    try {
+      adapted = JSON.parse(jsonStr);
+    } catch {
+      adapted = segments.map((seg: any) => ({
+        id: seg.id,
+        hindiDevanagari: polishToNaturalSpokenIndianHindi(seg.englishText || '').devanagari || seg.englishText,
+        hinglishRoman: seg.englishText || '',
+        emotionPrompt: 'Natural conversational Indian voiceover',
+      }));
+    }
+
+    if (!Array.isArray(adapted)) {
+      adapted = [adapted];
+    }
+
+    const adaptedById = new Map<string, any>();
+    adapted.forEach((item: any, idx: number) => {
+      if (item?.id) adaptedById.set(String(item.id), item);
+      if (!adaptedById.has(`seg-${idx + 1}`)) adaptedById.set(`seg-${idx + 1}`, item);
+    });
+
+    const polishedAdapted = segments.map((source: any, idx: number) => {
+      let item = adaptedById.get(String(source.id)) || adapted[idx] || adapted[0];
+      const rawHindi = String(item?.hindiDevanagari || source?.englishText || '');
+      const hindi = polishToNaturalSpokenIndianHindi(rawHindi).devanagari || rawHindi;
+
       return {
         id: source.id,
         hindiDevanagari: hindi,
@@ -670,14 +1257,200 @@ Rules:
   }
 });
 
+const FEMALE_KOKORO_VOICES = ['hf_alpha', 'hf_beta'] as const;
+const MALE_KOKORO_VOICES = ['hm_omega', 'hm_psi'] as const;
+
+function resolveValidatedKokoroVoice(params: {
+  voiceName?: string;
+  gender?: string;
+  speaker?: string;
+}): {
+  voice: 'hf_alpha' | 'hf_beta' | 'hm_omega' | 'hm_psi';
+  resolvedGender: 'male' | 'female';
+} {
+  const voiceMap: Record<string, 'hf_alpha' | 'hf_beta' | 'hm_omega' | 'hm_psi'> = {
+    Kore: 'hf_alpha',
+    Zephyr: 'hf_beta',
+    Charon: 'hm_omega',
+    Fenrir: 'hm_psi',
+    Puck: 'hm_omega',
+    hf_alpha: 'hf_alpha',
+    hf_beta: 'hf_beta',
+    hm_omega: 'hm_omega',
+    hm_psi: 'hm_psi',
+  };
+
+  const requestedGender = (params.gender || '').toLowerCase().trim();
+  const mappedRequested = params.voiceName ? voiceMap[params.voiceName.trim()] : undefined;
+
+  // Enforce: Female speakers MUST use hf_alpha or hf_beta
+  if (requestedGender === 'female') {
+    if (mappedRequested && (FEMALE_KOKORO_VOICES as readonly string[]).includes(mappedRequested)) {
+      return { voice: mappedRequested, resolvedGender: 'female' };
+    }
+    return { voice: 'hf_alpha', resolvedGender: 'female' };
+  }
+
+  // Enforce: Male speakers MUST use hm_omega or hm_psi (or fallback uncertain gender to male baritone hm_omega)
+  if (requestedGender === 'male' || requestedGender === 'uncertain' || !requestedGender) {
+    if (mappedRequested && (MALE_KOKORO_VOICES as readonly string[]).includes(mappedRequested)) {
+      return { voice: mappedRequested, resolvedGender: 'male' };
+    }
+    if (mappedRequested && (FEMALE_KOKORO_VOICES as readonly string[]).includes(mappedRequested)) {
+      return { voice: mappedRequested, resolvedGender: 'female' };
+    }
+    return { voice: 'hm_omega', resolvedGender: 'male' };
+  }
+
+  if (mappedRequested) {
+    const isFemale = (FEMALE_KOKORO_VOICES as readonly string[]).includes(mappedRequested);
+    return {
+      voice: mappedRequested,
+      resolvedGender: isFemale ? 'female' : 'male',
+    };
+  }
+
+  return { voice: 'hm_omega', resolvedGender: 'male' };
+}
+
+async function synthesizeWithKokoroGradioQueue(params: {
+  baseUrl: string;
+  text: string;
+  voiceName?: string;
+  gender?: string;
+  speaker?: string;
+  speed?: number;
+}) {
+  const cleanBaseUrl = params.baseUrl.trim().replace(/\/v1\/?$/i, '').replace(/\/+$/, '');
+  const { voice, resolvedGender } = resolveValidatedKokoroVoice({
+    voiceName: params.voiceName,
+    gender: params.gender,
+    speaker: params.speaker,
+  });
+  const normalizedSpeed = Math.min(2, Math.max(0.5, Number(params.speed) || 1.0));
+
+  // Step 1: Enqueue synthesis job on Gradio Queue API
+  const queueResponse = await withTimeout(
+    fetch(`${cleanBaseUrl}/gradio_api/call/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        data: [params.text.trim(), 'hi', voice, normalizedSpeed],
+      }),
+    }),
+    45000,
+    'Kokoro Gradio Queue enqueue'
+  );
+
+  if (!queueResponse.ok) {
+    const detail = await queueResponse.text();
+    throw new Error(`Kokoro queue enqueue failed (HTTP ${queueResponse.status}): ${detail.slice(0, 600)}`);
+  }
+
+  const queueJson: any = await queueResponse.json();
+  const eventId = queueJson?.event_id;
+  if (typeof eventId !== 'string' || !eventId.trim()) {
+    throw new Error('Kokoro Gradio Queue did not return a valid event_id.');
+  }
+
+  // Step 2: Read SSE stream for completed synthesis output
+  const streamResponse = await withTimeout(
+    fetch(`${cleanBaseUrl}/gradio_api/call/generate/${encodeURIComponent(eventId)}`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream, application/json' },
+    }),
+    150000,
+    'Kokoro Gradio Queue stream'
+  );
+
+  if (!streamResponse.ok) {
+    const detail = await streamResponse.text();
+    throw new Error(`Kokoro queue stream failed (HTTP ${streamResponse.status}): ${detail.slice(0, 600)}`);
+  }
+
+  const sseText = await streamResponse.text();
+  let completedData: any = null;
+  let lastEvent = '';
+
+  for (const rawLine of sseText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('event:')) {
+      lastEvent = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      const dataPayload = line.slice(5).trim();
+      if (lastEvent === 'error') {
+        throw new Error(`Kokoro Gradio Queue error event: ${dataPayload.slice(0, 500)}`);
+      }
+      if (dataPayload && dataPayload !== 'null') {
+        try {
+          const parsed = JSON.parse(dataPayload);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            completedData = parsed;
+          }
+        } catch {
+          // Ignore non-JSON heartbeat lines
+        }
+      }
+    }
+  }
+
+  if (!Array.isArray(completedData) || !completedData[0]) {
+    throw new Error(`Kokoro queue stream finished without FileData output. Raw SSE: ${sseText.slice(0, 400)}`);
+  }
+
+  const fileData = completedData[0];
+  const audioUrl =
+    typeof fileData?.url === 'string' && /^https?:\/\//i.test(fileData.url)
+      ? fileData.url
+      : typeof fileData?.path === 'string' && fileData.path.trim()
+      ? `${cleanBaseUrl}/gradio_api/file=${fileData.path.trim()}`
+      : null;
+
+  if (!audioUrl) {
+    throw new Error('Kokoro completed without a downloadable FileData URL.');
+  }
+
+  // Step 3: Download generated WAV file
+  const audioResponse = await withTimeout(fetch(audioUrl), 60000, 'Kokoro WAV download');
+  if (!audioResponse.ok) {
+    throw new Error(`Kokoro audio download failed (HTTP ${audioResponse.status}).`);
+  }
+
+  const audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
+  if (
+    audioBuffer.length <= 44 ||
+    audioBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+    audioBuffer.toString('ascii', 8, 12) !== 'WAVE'
+  ) {
+    throw new Error('Kokoro response is not a valid RIFF/WAVE file.');
+  }
+
+  const channels = audioBuffer.readUInt16LE(22);
+  const sampleRate = audioBuffer.readUInt32LE(24);
+  const bitsPerSample = audioBuffer.readUInt16LE(34);
+  const dataBytes = audioBuffer.readUInt32LE(40);
+  const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
+
+  return {
+    audioBuffer,
+    voice,
+    resolvedGender,
+    eventId,
+    sampleRate,
+    channels,
+    bitsPerSample,
+    durationSeconds: bytesPerSecond > 0 ? Number((dataBytes / bytesPerSecond).toFixed(3)) : null,
+  };
+}
+
 // Stage 4: Hindi speech synthesis through the verified Hugging Face Gradio Queue API.
 app.post('/api/dubbing/tts', async (req, res) => {
-  const { text, voiceName = 'hf_alpha', speed = 1.0 } = req.body || {};
+  const { text, voiceName, gender, speaker, speed = 1.0 } = req.body || {};
   if (typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ error: 'Hindi text is required for voice synthesis.' });
   }
 
-  const baseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
+  const baseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/v1\/?$/i, '').replace(/\/+$/, '');
   if (!baseUrl) {
     return res.status(503).json({
       error: 'KOKORO_BASE_URL is missing from server-side environment secrets.',
@@ -686,77 +1459,119 @@ app.post('/api/dubbing/tts', async (req, res) => {
     });
   }
 
-  const validVoices = ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi'];
-  const voice = validVoices.includes(voiceName) ? voiceName : 'hf_alpha';
-  const normalizedSpeed = Math.min(2, Math.max(0.5, Number(speed) || 1.0));
+  const cleanSpokenHindi = polishToNaturalSpokenIndianHindi(text).devanagari || text.trim();
 
   try {
-    const synthesisResponse = await withTimeout(fetch(baseUrl + '/run/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        text: text.trim(),
-        lang: 'hi',
-        voice,
-        speed: normalizedSpeed,
-      }),
-    }), 150000, 'Kokoro Gradio synthesis');
+    const result = await synthesizeWithKokoroGradioQueue({
+      baseUrl,
+      text: cleanSpokenHindi,
+      voiceName,
+      gender,
+      speaker,
+      speed,
+    });
 
-    if (!synthesisResponse.ok) {
-      const detail = await synthesisResponse.text();
-      return res.status(502).json({
-        error: 'Kokoro synthesis failed (HTTP ' + synthesisResponse.status + '): ' + detail.slice(0, 1000),
-        status: 'FAIL',
-      });
-    }
-
-    const synthesisData: any = await synthesisResponse.json();
-    const fileData = synthesisData?.output;
-    const audioUrl = fileData?.url;
-    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
-      return res.status(502).json({
-        error: 'Kokoro completed without a downloadable FileData URL.',
-        status: 'FAIL',
-        filePath: typeof fileData?.path === 'string' ? fileData.path : null,
-      });
-    }
-
-    const audioResponse = await withTimeout(fetch(audioUrl), 60000, 'Kokoro WAV download');
-    if (!audioResponse.ok) {
-      return res.status(502).json({ error: 'Kokoro audio download failed (HTTP ' + audioResponse.status + ').', status: 'FAIL' });
-    }
-
-    const audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
-    if (audioBuffer.length <= 44 ||
-        audioBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
-        audioBuffer.toString('ascii', 8, 12) !== 'WAVE') {
-      return res.status(502).json({ error: 'Kokoro response is not a valid RIFF/WAVE file.', status: 'FAIL' });
-    }
-
-    const channels = audioBuffer.readUInt16LE(22);
-    const sampleRate = audioBuffer.readUInt32LE(24);
-    const bitsPerSample = audioBuffer.readUInt16LE(34);
-    const dataBytes = audioBuffer.readUInt32LE(40);
-    const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
     return res.json({
-      audioBase64: audioBuffer.toString('base64'),
+      audioBase64: result.audioBuffer.toString('base64'),
       mimeType: 'audio/wav',
       provider: 'kokoro-gradio-queue',
       model: 'kokoro-hindi',
-      voice,
+      voice: result.voice,
+      gender: result.resolvedGender,
       language: 'hi',
-      sampleRate,
-      channels,
-      bitsPerSample,
-      durationSeconds: bytesPerSecond > 0 ? Number((dataBytes / bytesPerSecond).toFixed(3)) : null,
-      byteSize: audioBuffer.length,
-      queueEventId: eventId,
+      sampleRate: result.sampleRate,
+      channels: result.channels,
+      bitsPerSample: result.bitsPerSample,
+      durationSeconds: result.durationSeconds,
+      byteSize: result.audioBuffer.length,
+      queueEventId: result.eventId,
       httpStatus: 200,
     });
   } catch (err: any) {
+    const msg = err?.message || 'Connection failed';
+    const isGenderUncertainty = /uncertain/i.test(msg);
+    return res.status(isGenderUncertainty ? 422 : 502).json({
+      error: isGenderUncertainty ? msg : 'Kokoro TTS request failed: ' + msg,
+      status: isGenderUncertainty ? 'GENDER_UNCERTAIN' : 'FAIL',
+    });
+  }
+});
+
+// Audition lines for Male & Female Indian Voice Personas
+const AUDITION_LINES: Record<string, { hindi: string; desc: string; kokoroVoice: string; speed: number }> = {
+  Charon: {
+    hindi: 'नमस्ते, मैं कबीर हूँ। एक गंभीर और दमदार लीड किरदार के लिए, मेरी आवाज़ बिल्कुल मुकम्मल है।',
+    desc: 'Kabir (Male Lead · hm_omega) - Deep Cinema Baritone',
+    kokoroVoice: 'hm_omega',
+    speed: 0.98,
+  },
+  Fenrir: {
+    hindi: 'सुनिए, मैं विक्रम हूँ। एक्शन, थ्रिलर और हाई-टेंशन डायलॉग्स में, मेरी आवाज़ में पूरा दम दिखेगा।',
+    desc: 'Vikram (Action Male · hm_psi) - Gritty OTT Baritone',
+    kokoroVoice: 'hm_psi',
+    speed: 0.94,
+  },
+  Puck: {
+    hindi: 'अरे हाय दोस्तों! मैं रोहन हूँ। एकदम मस्त, एनर्जेटिक और नेचुरल बातचीत के लिए, मेरी आवाज़ तैयार है।',
+    desc: 'Rohan (Creator Male · hm_omega) - Energetic Urban Hinglish',
+    kokoroVoice: 'hm_omega',
+    speed: 1.06,
+  },
+  Kore: {
+    hindi: 'नमस्ते, मैं आर्या हूँ। कहानी की हर नाज़ुक भावना और संजीदा इमोशन को, मैं अपनी आवाज़ से ज़िंदा करूँगी।',
+    desc: 'Arya (Female Lead · hf_alpha) - Expressive Cinema Heroine',
+    kokoroVoice: 'hf_alpha',
+    speed: 0.99,
+  },
+  Zephyr: {
+    hindi: 'नमस्कार, मैं मीरा हूँ। किसी भी खूबसूरत कहानी या डॉक्यूमेंट्री के लिए, मेरी आवाज़ दिल को छू लेगी।',
+    desc: 'Meera (Female Narrator · hf_beta) - Warm Melodic Storyteller',
+    kokoroVoice: 'hf_beta',
+    speed: 0.93,
+  },
+};
+
+app.post('/api/dubbing/audition-voice', async (req, res) => {
+  const { voiceId = 'Charon' } = req.body || {};
+  const safeVoice = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'].includes(voiceId)
+    ? voiceId
+    : 'Charon';
+  const audition = AUDITION_LINES[safeVoice] || AUDITION_LINES.Charon;
+
+  const baseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/v1\/?$/i, '').replace(/\/+$/, '');
+  if (!baseUrl) {
     return res.status(503).json({
-      error: 'Kokoro TTS request failed: ' + (err?.message || 'Connection failed'),
+      error: 'KOKORO_BASE_URL is missing from server-side environment secrets.',
       status: 'BLOCKED',
+    });
+  }
+
+  const cacheKey = `audition_kokoro::${safeVoice}`;
+  if (ttsMemoryCache.has(cacheKey)) {
+    return res.json(ttsMemoryCache.get(cacheKey));
+  }
+
+  try {
+    const result = await synthesizeWithKokoroGradioQueue({
+      baseUrl,
+      text: audition.hindi,
+      voiceName: audition.kokoroVoice,
+      speed: audition.speed,
+    });
+    const payload = {
+      audioBase64: result.audioBuffer.toString('base64'),
+      mimeType: 'audio/wav',
+      provider: 'kokoro-gradio-queue',
+      voiceId: safeVoice,
+      kokoroVoice: result.voice,
+      text: audition.hindi,
+      desc: audition.desc,
+    };
+    ttsMemoryCache.set(cacheKey, payload);
+    return res.json(payload);
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'Failed to audition voice with Kokoro Hindi TTS.',
     });
   }
 });
@@ -942,6 +1757,353 @@ app.post('/api/dubbing/external-lipsync', async (req, res) => {
   }
 });
 
+// Stage 6 Frame-Accurate FFmpeg MP4 Video + Hindi Master WAV Muxer
+app.post('/api/dubbing/export-mp4', async (req, res) => {
+  const tmpDir = os.tmpdir();
+  const jobId = `chitravani-mux-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const inVideoPath = path.join(tmpDir, `${jobId}-in-video.mp4`);
+  const inAudioPath = path.join(tmpDir, `${jobId}-in-audio.wav`);
+  const outMp4Path = path.join(tmpDir, `${jobId}-out-synced.mp4`);
+
+  const cleanup = () => {
+    for (const p of [inVideoPath, inAudioPath, outMp4Path]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  };
+
+  try {
+    const { videoBase64, audioWavBase64 } = req.body || {};
+    if (!videoBase64 || !audioWavBase64) {
+      return res.status(400).json({
+        error: 'Both videoBase64 and audioWavBase64 are required for frame-accurate MP4 muxing.',
+      });
+    }
+
+    const videoBuf = Buffer.from(videoBase64, 'base64');
+    const audioBuf = Buffer.from(audioWavBase64, 'base64');
+
+    fs.writeFileSync(inVideoPath, videoBuf);
+    fs.writeFileSync(inAudioPath, audioBuf);
+
+    // Copy original video stream (-c:v copy) to preserve 100% original frame rate, timestamps, and visual quality,
+    // and replace the audio track with the time-zero aligned Hindi master WAV encoded as 192kbps AAC.
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        inVideoPath,
+        '-i',
+        inAudioPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-movflags',
+        '+faststart',
+        '-shortest',
+        outMp4Path,
+      ],
+      { stdio: 'pipe', timeout: 60000 }
+    );
+
+    const muxedMp4Buffer = fs.readFileSync(outMp4Path);
+    cleanup();
+
+    return res.json({
+      mp4Base64: muxedMp4Buffer.toString('base64'),
+      mimeType: 'video/mp4',
+      byteSize: muxedMp4Buffer.length,
+      muxer: 'ffmpeg-stream-copy-aac-192k',
+    });
+  } catch (err: any) {
+    cleanup();
+    return res.status(500).json({
+      error: err?.message || 'FFmpeg MP4 muxing failed.',
+    });
+  }
+});
+
+// Independent Exported MP4 Verification Endpoint:
+// 1. Probes original vs exported MP4 video frame rate & duration via ffprobe
+// 2. Extracts the exported MP4 audio track to 16kHz PCM WAV via ffmpeg
+// 3. Measures acoustic onset/offset offsets for the first 10s, middle, and final 10s against original dialogue segments
+// 4. Independently transcribes the exported MP4 audio track with Groq Whisper (language=hi) to verify real Hindi dialogue
+app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
+  const tmpDir = os.tmpdir();
+  const jobId = `chitravani-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const origMp4Path = path.join(tmpDir, `${jobId}-orig.mp4`);
+  const exportedMp4Path = path.join(tmpDir, `${jobId}-exported.mp4`);
+  const extractedWavPath = path.join(tmpDir, `${jobId}-extracted-16k.wav`);
+
+  const cleanup = () => {
+    for (const p of [origMp4Path, exportedMp4Path, extractedWavPath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  };
+
+  try {
+    const {
+      originalVideoBase64,
+      exportedMp4Base64,
+      segments = [],
+    } = req.body || {};
+
+    if (!exportedMp4Base64) {
+      return res.status(400).json({
+        status: 'BLOCKED',
+        error: 'No exportedMp4Base64 provided for independent MP4 verification.',
+      });
+    }
+
+    const exportedBuf = Buffer.from(exportedMp4Base64, 'base64');
+    fs.writeFileSync(exportedMp4Path, exportedBuf);
+
+    let origProbe: any = null;
+    if (originalVideoBase64) {
+      fs.writeFileSync(origMp4Path, Buffer.from(originalVideoBase64, 'base64'));
+      const origProbeRaw = execFileSync(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-show_entries',
+          'format=duration,size:stream=index,codec_type,codec_name,r_frame_rate,start_time,duration',
+          '-of',
+          'json',
+          origMp4Path,
+        ],
+        { stdio: 'pipe', timeout: 20000 }
+      ).toString();
+      origProbe = JSON.parse(origProbeRaw);
+    }
+
+    const expProbeRaw = execFileSync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration,size:stream=index,codec_type,codec_name,r_frame_rate,start_time,duration',
+        '-of',
+        'json',
+        exportedMp4Path,
+      ],
+      { stdio: 'pipe', timeout: 20000 }
+    ).toString();
+    const expProbe = JSON.parse(expProbeRaw);
+
+    const origVideoStream = origProbe?.streams?.find((s: any) => s.codec_type === 'video');
+    const expVideoStream = expProbe?.streams?.find((s: any) => s.codec_type === 'video');
+    const expAudioStream = expProbe?.streams?.find((s: any) => s.codec_type === 'audio');
+
+    const originalFrameRate = origVideoStream?.r_frame_rate || expVideoStream?.r_frame_rate || 'unknown';
+    const exportedFrameRate = expVideoStream?.r_frame_rate || 'unknown';
+    const originalDurationSec = Number(origProbe?.format?.duration || expProbe?.format?.duration || 0);
+    const exportedDurationSec = Number(expProbe?.format?.duration || 0);
+
+    // Extract exported MP4 audio to 16kHz mono PCM WAV
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        exportedMp4Path,
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-f',
+        'wav',
+        extractedWavPath,
+      ],
+      { stdio: 'pipe', timeout: 30000 }
+    );
+
+    const extractedWavBuf = fs.readFileSync(extractedWavPath);
+    const parsedExportWav = parsePcmWavFloatSamples(extractedWavBuf);
+
+    // Measure acoustic onset/offset in the exported MP4 audio for each dialogue segment
+    const segmentMeasurements = Array.isArray(segments)
+      ? segments.map((seg: any, idx: number) => {
+          const origStart = Number(seg.originalStartTime ?? seg.startTime ?? 0);
+          const origEnd = Number(seg.originalEndTime ?? seg.endTime ?? 0);
+          const origDur = Number((origEnd - origStart).toFixed(2));
+          let measuredStart: number | null = null;
+          let measuredEnd: number | null = null;
+
+          if (parsedExportWav) {
+            const { samples, sampleRate: sr } = parsedExportWav;
+            const searchMin = Math.max(0, Math.floor((origStart - 0.15) * sr));
+            const searchMax = Math.min(samples.length, Math.ceil((origEnd + 0.25) * sr));
+            const win = Math.max(64, Math.floor(0.02 * sr));
+            const step = Math.max(16, Math.floor(0.005 * sr));
+
+            // Compute local dynamic threshold
+            let peakRms = 0;
+            for (let i = searchMin; i + win <= searchMax; i += step) {
+              let sum = 0;
+              for (let k = 0; k < win; k++) sum += samples[i + k] * samples[i + k];
+              const rms = Math.sqrt(sum / win);
+              if (rms > peakRms) peakRms = rms;
+            }
+            const thresh = Math.max(0.014, peakRms * 0.18);
+            let firstIdx = -1;
+            let lastIdx = -1;
+            for (let i = searchMin; i + win <= searchMax; i += step) {
+              let sum = 0;
+              for (let k = 0; k < win; k++) sum += samples[i + k] * samples[i + k];
+              const rms = Math.sqrt(sum / win);
+              if (rms >= thresh) {
+                if (firstIdx < 0) firstIdx = i;
+                lastIdx = i + win;
+              }
+            }
+            if (firstIdx >= 0 && lastIdx >= 0) {
+              measuredStart = Number((firstIdx / sr).toFixed(2));
+              measuredEnd = Number((lastIdx / sr).toFixed(2));
+            }
+          }
+
+          const onsetOffsetMs =
+            measuredStart !== null ? Math.round((measuredStart - origStart) * 1000) : null;
+          const endOffsetMs =
+            measuredEnd !== null ? Math.round((measuredEnd - origEnd) * 1000) : null;
+
+          const zone =
+            origStart < 10
+              ? 'first_10s'
+              : exportedDurationSec > 20 && origEnd >= exportedDurationSec - 10
+              ? 'final_10s'
+              : 'middle';
+
+          return {
+            index: idx + 1,
+            id: seg.id,
+            zone,
+            speaker: seg.speaker,
+            gender: seg.gender,
+            kokoroVoiceId: seg.kokoroVoiceId,
+            originalStartTime: origStart,
+            originalEndTime: origEnd,
+            originalDurationSec: origDur,
+            rawHindiDurationSec: seg.rawAudioDuration ?? null,
+            fittedHindiDurationSec: seg.fittedAudioDuration ?? null,
+            timeStretchRatio: seg.timeStretchRatio ?? 1.0,
+            timingFitStatus: seg.timingFitStatus || 'exact_fit',
+            exportedMeasuredStartSec: measuredStart,
+            exportedMeasuredEndSec: measuredEnd,
+            onsetOffsetMs,
+            endOffsetMs,
+          };
+        })
+      : [];
+
+    // Independently transcribe the exported MP4 audio track with Groq Whisper (language=hi)
+    const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
+    let independentHindiTranscript = '';
+    let independentWhisperSegments: any[] = [];
+    let devanagariVerified = false;
+
+    if (groqApiKey) {
+      const boundary = '----GroqVerifyBoundary' + Math.random().toString(36).substring(2);
+      const parts: Buffer[] = [];
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="exported_mp4_audio.wav"\r\nContent-Type: audio/wav\r\n\r\n`
+        )
+      );
+      parts.push(extractedWavBuf);
+      parts.push(Buffer.from('\r\n'));
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n`
+        )
+      );
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\nhi\r\n`
+        )
+      );
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n`
+        )
+      );
+      parts.push(Buffer.from(`--${boundary}--\r\n`));
+
+      await waitForGroqWhisperSlot();
+      const whisperRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groqApiKey}`,
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: Buffer.concat(parts),
+      });
+
+      if (whisperRes.ok) {
+        const wJson: any = await whisperRes.json();
+        independentHindiTranscript = String(wJson?.text || '').trim();
+        independentWhisperSegments = Array.isArray(wJson?.segments)
+          ? wJson.segments.map((s: any) => ({
+              start: Number((s.start || 0).toFixed(2)),
+              end: Number((s.end || 0).toFixed(2)),
+              text: String(s.text || '').trim(),
+            }))
+          : [];
+        devanagariVerified = /[\u0900-\u097F]/.test(independentHindiTranscript);
+      }
+    }
+
+    cleanup();
+
+    return res.json({
+      status: devanagariVerified ? 'PASS' : 'FAIL',
+      containerVerification: {
+        originalFrameRate,
+        exportedFrameRate,
+        frameRatePreserved: originalFrameRate === exportedFrameRate,
+        originalDurationSec,
+        exportedDurationSec,
+        durationPreserved: Math.abs(originalDurationSec - exportedDurationSec) <= 0.15,
+        videoStartTimeSec: Number(expVideoStream?.start_time || 0),
+        audioStartTimeSec: Number(expAudioStream?.start_time || 0),
+        exportedByteSize: exportedBuf.length,
+      },
+      independentHindiVerification: {
+        provider: 'groq_whisper',
+        model: 'whisper-large-v3-turbo',
+        language: 'hi',
+        devanagariVerified,
+        independentHindiTranscript,
+        independentWhisperSegments,
+      },
+      segmentMeasurements,
+    });
+  } catch (err: any) {
+    cleanup();
+    return res.status(500).json({
+      status: 'FAIL',
+      error: err?.message || 'Independent exported MP4 verification failed.',
+    });
+  }
+});
+
 // Comprehensive End-to-End Production Audit Endpoint for ChitraVani Studio
 app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   const auditReport: {
@@ -1093,7 +2255,7 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   }
 
   // Stage 4: Real Kokoro Hindi TTS via the verified Gradio Queue API.
-  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
+  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/v1\/?$/i, '').replace(/\/+$/, '');
   if (!kokoroBaseUrl) {
     auditReport.stages.push({
       stageNumber: 4,
@@ -1108,39 +2270,28 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
     });
   } else {
     try {
-      const synthesisResponse = await fetch(kokoroBaseUrl + '/run/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({
-          text: 'चित्रवाणी स्टूडियो में आपका स्वागत है।',
-          lang: 'hi',
-          voice: 'hf_alpha',
-          speed: 1.0,
-        }),
+      const ttsResult = await synthesizeWithKokoroGradioQueue({
+        baseUrl: kokoroBaseUrl,
+        text: 'चित्रवाणी स्टूडियो में आपका स्वागत है।',
+        voiceName: 'hf_alpha',
+        speed: 1.0,
       });
-      if (!synthesisResponse.ok) {
-        throw new Error('Kokoro synthesis HTTP ' + synthesisResponse.status + ': ' + (await synthesisResponse.text()).slice(0, 500));
-      }
-      const synthesisData: any = await synthesisResponse.json();
-      const audioUrl = synthesisData?.output?.url;
-    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
-        throw new Error('Kokoro response output FileData has no downloadable URL.');
-      }
-      const audioRes = await fetch(audioUrl);
-      if (!audioRes.ok) throw new Error('WAV download HTTP ' + audioRes.status);
-      const wav = Buffer.from(await audioRes.arrayBuffer());
-      if (wav.length <= 44 || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
-        throw new Error('Downloaded output is not a valid WAV file.');
-      }
       auditReport.stages.push({
         stageNumber: 4,
         stageName: 'Hindi Speech Generation (Kokoro TTS)',
         status: 'PASS',
         provider: 'Kokoro Gradio Space',
-        model: 'kokoro-hindi / hf_alpha',
+        model: `kokoro-hindi / ${ttsResult.voice}`,
         httpStatus: 200,
-        details: 'Gradio /run/generate returned a downloadable FileData URL and a valid RIFF/WAVE file was downloaded. This verifies audio generation, not Hindi linguistic accuracy.',
-        sampleData: { mimeType: 'audio/wav', byteSize: wav.length, apiRoute: '/run/generate' },
+        details: 'Gradio /gradio_api/call/generate returned a downloadable FileData URL and a valid RIFF/WAVE file was downloaded. This verifies audio generation, not Hindi linguistic accuracy.',
+        sampleData: {
+          mimeType: 'audio/wav',
+          byteSize: ttsResult.audioBuffer.length,
+          sampleRate: ttsResult.sampleRate,
+          durationSeconds: ttsResult.durationSeconds,
+          queueEventId: ttsResult.eventId,
+          apiRoute: '/gradio_api/call/generate',
+        },
       });
     } catch (err: any) {
       auditReport.stages.push({

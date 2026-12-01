@@ -943,80 +943,80 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
       localValidation: 'BLOCKED / CONFIGURATION_MISSING',
       upstreamRequestSent: false,
       provider: 'Groq API',
-      model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
+      model: 'Not sent',
       httpStatus: null,
       details: 'GROQ_API_KEY missing. No upstream request sent.',
     });
   } else {
-    try {
-        const modelConfig = getGroqTranslationModel();
-      if (modelConfig.misconfigured || !modelConfig.model) {
+    const modelConfig = getGroqTranslationModel();
+    if (modelConfig.misconfigured || !modelConfig.model) {
+      auditReport.stages.push({
+        stageNumber: 3,
+        stageName: 'Groq Hindi Translation',
+        status: 'BLOCKED',
+        localValidation: 'BLOCKED / INVALID_TRANSLATION_MODEL_CONFIGURATION',
+        upstreamRequestSent: false,
+        provider: 'Groq API',
+        model: 'Not sent (invalid configuration)',
+        httpStatus: null,
+        details: 'GROQ_TRANSLATION_MODEL must contain a model ID, not an API key. No upstream request was sent.',
+      });
+    } else {
+      try {
+        const translationModel = modelConfig.model;
+        const testSegments = [{ id: 'audit-1', englishText: 'Welcome to ChitraVani Studio.' }];
+        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + groqApiKey,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+          },
+          body: JSON.stringify({
+            model: translationModel,
+            messages: [
+              { role: 'system', content: 'Translate each segment into natural Hindi in Devanagari. Return only a JSON array with id and hindiDevanagari.' },
+              { role: 'user', content: JSON.stringify(testSegments) },
+            ],
+            temperature: 0.2,
+            max_tokens: 512,
+          }),
+        });
+        if (!groqRes.ok) {
+          const errText = await groqRes.text();
+          throw new Error('Groq translation HTTP ' + groqRes.status + ': ' + errText.slice(0, 700));
+        }
+        const data: any = await groqRes.json();
+        const raw = String(data?.choices?.[0]?.message?.content || '').trim();
+        const match = raw.match(/\\[[\\s\\S]*\\]/);
+        if (!match) throw new Error('Groq response did not contain a JSON array.');
+        const translated = JSON.parse(match[0]);
+        const hindi = Array.isArray(translated)
+          ? String(translated.find((item: any) => item?.id === 'audit-1')?.hindiDevanagari || '')
+          : '';
+        if (!hindi || !/[\\u0900-\\u097F]/.test(hindi)) {
+          throw new Error('Groq response did not contain verified Devanagari Hindi text.');
+        }
         auditReport.stages.push({
           stageNumber: 3,
           stageName: 'Groq Hindi Translation',
-          status: 'BLOCKED',
-          localValidation: 'BLOCKED / INVALID_TRANSLATION_MODEL_CONFIGURATION',
-          upstreamRequestSent: false,
+          status: 'PASS',
           provider: 'Groq API',
-          model: 'Not sent (invalid configuration)',
-          httpStatus: null,
-          details: 'GROQ_TRANSLATION_MODEL must contain a model ID, not an API key. No upstream request was sent.',
-        });
-      } else {
-      const translationModel = modelConfig.model;
-      const testSegments = [{ id: 'audit-1', englishText: 'Welcome to ChitraVani Studio.' }];
-      const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': 'Bearer ' + groqApiKey,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-        },
-        body: JSON.stringify({
           model: translationModel,
-          messages: [
-            { role: 'system', content: 'Translate each segment into natural Hindi in Devanagari. Return only a JSON array with id and hindiDevanagari.' },
-            { role: 'user', content: JSON.stringify(testSegments) },
-          ],
-          temperature: 0.2,
-          max_tokens: 512,
-        }),
-      });
-      if (!groqRes.ok) {
-        const errText = await groqRes.text();
-        throw new Error('Groq translation HTTP ' + groqRes.status + ': ' + errText.slice(0, 700));
-      }
-      const data: any = await groqRes.json();
-      const raw = String(data?.choices?.[0]?.message?.content || '').trim();
-      const match = raw.match(/\[[\s\S]*\]/);
-      if (!match) throw new Error('Groq response did not contain a JSON array.');
-      const translated = JSON.parse(match[0]);
-      const hindi = Array.isArray(translated)
-        ? String(translated.find((item: any) => item?.id === 'audit-1')?.hindiDevanagari || '')
-        : '';
-      if (!hindi || !/[\u0900-\u097F]/.test(hindi)) {
-        throw new Error('Groq response did not contain verified Devanagari Hindi text.');
-      }
-      auditReport.stages.push({
-        stageNumber: 3,
-        stageName: 'Groq Hindi Translation',
-        status: 'PASS',
-        provider: 'Groq API',
-        model: translationModel,
-        httpStatus: groqRes.status,
-        details: 'Groq returned a valid translation response containing Devanagari characters for the audit test sentence. This is a provider test, not a translation of uploaded media.',
-        sampleData: { hindiTranslation: hindi },
-      });
-    } catch (err: any) {
-      auditReport.stages.push({
-        stageNumber: 3,
-        stageName: 'Groq Hindi Translation',
-        status: 'FAIL',
-        provider: 'Groq API',
-        model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
-        httpStatus: 502,
-        details: err?.message || 'Groq Hindi translation test failed.',
-      });
+          httpStatus: groqRes.status,
+          details: 'Groq returned a valid translation response containing Devanagari characters for the audit test sentence. This is a provider test, not a translation of uploaded media.',
+          sampleData: { hindiTranslation: hindi },
+        });
+      } catch (err: any) {
+        auditReport.stages.push({
+          stageNumber: 3,
+          stageName: 'Groq Hindi Translation',
+          status: 'FAIL',
+          provider: 'Groq API',
+          model: 'Groq translation provider test',
+          httpStatus: 502,
+          details: err?.message || 'Groq Hindi translation test failed.',
+        });
       }
     }
   }

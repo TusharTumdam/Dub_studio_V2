@@ -99,6 +99,14 @@ function getVerifiedTranslationModels(): string[] {
   return ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-2.5-pro', 'gemini-1.5-pro'];
 }
 
+function getVerifiedGroqTranslationModel(): string {
+  const m = (process.env.GROQ_TRANSLATION_MODEL || '').trim();
+  if (!m || m.startsWith('gsk_')) {
+    return 'openai/gpt-oss-20b';
+  }
+  return m;
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -521,7 +529,7 @@ app.get('/api/dubbing/providers/status', async (_req, res) => {
   return res.json({
     groq: {
       configured: groqConfigured,
-      model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
+      model: getVerifiedGroqTranslationModel(),
     },
     kokoro: {
       configured: kokoroConfigured,
@@ -634,7 +642,7 @@ app.post('/api/dubbing/translate', async (req, res) => {
       return res.status(400).json({ error: 'No dialogue segments provided for translation.' });
     }
 
-    const translationModel = process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b';
+    const translationModel = getVerifiedGroqTranslationModel();
 
     const systemPrompt = `You are India's top Human Voiceover & Dubbing Director in Mumbai. Translate and adapt each English timecoded video segment into natural, conversational Indian Hindi in Devanagari script ("hindiDevanagari") and Romanized Hinglish ("hinglishRoman").
 Rules:
@@ -1478,13 +1486,13 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
       localValidation: 'BLOCKED / CONFIGURATION_MISSING',
       upstreamRequestSent: false,
       provider: 'Groq API',
-      model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
+      model: getVerifiedGroqTranslationModel(),
       httpStatus: null,
       details: 'GROQ_API_KEY is missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent.',
     });
   } else {
     try {
-      const translationModel = process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b';
+      const translationModel = getVerifiedGroqTranslationModel();
       const testSegments = [{ id: 'seg-1', englishText: 'Welcome to ChitraVani Studio production test.' }];
 
       const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -1536,7 +1544,7 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
         stageName: 'Groq Hindi Translation',
         status: 'FAIL',
         provider: 'Groq API',
-        model: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
+        model: getVerifiedGroqTranslationModel(),
         httpStatus: 500,
         details: err?.message || 'Groq translation network error.',
       });

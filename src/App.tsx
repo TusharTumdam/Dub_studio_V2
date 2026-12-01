@@ -25,7 +25,7 @@ import {
   AudioMixConfig,
   DubbingSegment,
   ExternalProviderConfig,
-  GeminiVoiceId,
+  VoicePersonaId,
   GlobalSourceLanguage,
   IndianVocalDialect,
   PipelineStageNumber,
@@ -211,7 +211,7 @@ export default function App() {
   const [indianDialect, setIndianDialect] = useState<IndianVocalDialect>(
     STUDIO_SAMPLE_REELS[0].defaultDialect
   );
-  const [globalVoiceId, setGlobalVoiceId] = useState<GeminiVoiceId>(
+  const [globalVoiceId, setGlobalVoiceId] = useState<VoicePersonaId>(
     STUDIO_SAMPLE_REELS[0].defaultVoice
   );
   const originalPitchHzRef = useRef<number>(134);
@@ -221,6 +221,11 @@ export default function App() {
 
   // Extracted Original AudioBuffer & Waveform
   const originalAudioBufferRef = useRef<AudioBuffer | null>(null);
+  // Keep completed 30-second transcription windows in memory so a 429/network failure can resume.
+  const transcriptionResumeRef = useRef<{ key: string; windows: Map<number, any[]> }>({
+    key: '',
+    windows: new Map(),
+  });
   const mixedMasterBufferRef = useRef<AudioBuffer | null>(null);
   const [extractedWavBase64, setExtractedWavBase64] = useState<string | null>(null);
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>(() =>
@@ -231,7 +236,7 @@ export default function App() {
   const [segments, setSegments] = useState<DubbingSegment[]>(() =>
     STUDIO_SAMPLE_REELS[0].segments.map((s, idx) => {
       const gen = inferCharacterGender(s.speaker, s.englishText);
-      const assignedVoice: GeminiVoiceId =
+      const assignedVoice: VoicePersonaId =
         gen === 'female'
           ? ['Kore', 'Zephyr'].includes(STUDIO_SAMPLE_REELS[0].defaultVoice)
             ? STUDIO_SAMPLE_REELS[0].defaultVoice
@@ -300,17 +305,9 @@ export default function App() {
   // External Provider Configuration
   const [isProviderModalOpen, setIsProviderModalOpen] = useState<boolean>(false);
   const [providerConfig, setProviderConfig] = useState<ExternalProviderConfig>({
-    elevenLabsEnabled: false,
-    elevenLabsApiKey: '',
-    elevenLabsVoiceId: 'JBFqnCBsd6RMkjVDRZzb',
-    elevenLabsModelId: 'eleven_multilingual_v2',
-    useHighExpressiveGeminiTts: true,
     externalLipSyncEnabled: false,
     externalLipSyncEndpoint: '',
     externalLipSyncApiKey: '',
-    nvidiaEnabled: false,
-    nvidiaApiKey: '',
-    nvidiaModel: 'moonshotai/kimi-k3.1-pro',
   });
 
   // Firebase Auth & Project Persistence
@@ -330,7 +327,7 @@ export default function App() {
     if (proj.sourceLanguage) setSourceLanguage(proj.sourceLanguage as GlobalSourceLanguage);
     if (proj.adaptationStyle) setAdaptationStyle(proj.adaptationStyle as AdaptationStyle);
     if (proj.indianDialect) setIndianDialect(proj.indianDialect as IndianVocalDialect);
-    if (proj.globalVoiceId) setGlobalVoiceId(proj.globalVoiceId as GeminiVoiceId);
+    if (proj.globalVoiceId) setGlobalVoiceId(proj.globalVoiceId as VoicePersonaId);
     if (proj.durationSeconds) updateDurationSeconds(proj.durationSeconds);
     if (loadedSegs && loadedSegs.length > 0) {
       setSegments(loadedSegs);
@@ -443,7 +440,7 @@ export default function App() {
   // Synthesize a single segment's realistic Indian Hindi WAV via /api/dubbing/tts
   const synthesizeSegmentHelper = async (
     seg: DubbingSegment,
-    lockedVoiceOverride?: GeminiVoiceId
+    lockedVoiceOverride?: VoicePersonaId
   ): Promise<DubbingSegment> => {
     let textToSpeak = (seg.hindiDevanagari || seg.hinglishRoman || '').trim();
     if (!textToSpeak && seg.englishText?.trim()) {
@@ -456,7 +453,6 @@ export default function App() {
             sourceLanguage,
             indianDialect: seg.indianDialect || indianDialect,
             segments: [seg],
-            geminiApiKey: providerConfig.geminiApiKey,
           }),
         });
         if (tOk && tData?.adapted?.[0]?.hindiDevanagari) {
@@ -467,7 +463,7 @@ export default function App() {
       } catch {}
     }
     if (!textToSpeak) {
-      textToSpeak = seg.englishText || 'नमस्ते दोस्तों';
+      throw new Error(`Hindi translation is missing for segment #${seg.index + 1}; refusing to synthesize English fallback.`);
     }
 
     const lockedVoice = lockedVoiceOverride || seg.voiceId || globalVoiceId;
@@ -477,20 +473,8 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: textToSpeak,
-        voiceName: lockedVoice,
-        emotionPrompt: seg.emotionPrompt,
-        indianDialect: seg.indianDialect || indianDialect,
-        useScreenplayModel: providerConfig.useHighExpressiveGeminiTts,
-        originalPitchHz: originalPitchHzRef.current,
-        geminiApiKey: providerConfig.geminiApiKey,
-        elevenLabsConfig: providerConfig.elevenLabsEnabled
-          ? {
-              enabled: true,
-              apiKey: providerConfig.elevenLabsApiKey,
-              voiceId: providerConfig.elevenLabsVoiceId,
-              modelId: providerConfig.elevenLabsModelId || 'eleven_multilingual_v2',
-            }
-          : undefined,
+        voiceName: 'hf_alpha',
+        speed: 1.0,
       }),
     });
 
@@ -519,24 +503,24 @@ export default function App() {
   const runStage4To6VoiceAndMix = useCallback(
     async (
       segsInput?: DubbingSegment[],
-      lockedVoiceOverride?: GeminiVoiceId
+      lockedVoiceOverride?: VoicePersonaId
     ): Promise<AudioBuffer | null> => {
       const targetSegs = segsInput || segments;
       if (targetSegs.length === 0) return null;
 
-      const MALE_VOICES: GeminiVoiceId[] = ['Charon', 'Fenrir', 'Puck'];
-      const FEMALE_VOICES: GeminiVoiceId[] = ['Kore', 'Zephyr'];
+      const MALE_VOICES: VoicePersonaId[] = ['Charon', 'Fenrir', 'Puck'];
+      const FEMALE_VOICES: VoicePersonaId[] = ['Kore', 'Zephyr'];
       let maleCounter = 0;
       let femaleCounter = 0;
 
       // Character-locked voice map: normalizes speaker labels so the same character strictly retains 1 gender-accurate voice for the entire video
-      const characterVoiceLockMap = new Map<string, GeminiVoiceId>();
+      const characterVoiceLockMap = new Map<string, VoicePersonaId>();
       targetSegs.forEach((s) => {
         const gen = s.gender || inferCharacterGender(s.speaker, s.englishText);
         const canonicalKey = normalizeCanonicalSpeakerKey(s.speaker, gen);
         if (!characterVoiceLockMap.has(canonicalKey)) {
           if (gen === 'female') {
-            const preferredFemale: GeminiVoiceId =
+            const preferredFemale: VoicePersonaId =
               lockedVoiceOverride && FEMALE_VOICES.includes(lockedVoiceOverride)
                 ? lockedVoiceOverride
                 : s.voiceId && FEMALE_VOICES.includes(s.voiceId)
@@ -544,7 +528,7 @@ export default function App() {
                 : FEMALE_VOICES.includes(globalVoiceId)
                 ? globalVoiceId
                 : 'Kore';
-            const femalePool: GeminiVoiceId[] = [
+            const femalePool: VoicePersonaId[] = [
               preferredFemale,
               ...FEMALE_VOICES.filter((v) => v !== preferredFemale),
             ];
@@ -557,7 +541,7 @@ export default function App() {
             characterVoiceLockMap.set(canonicalKey, assignedFemale);
             femaleCounter++;
           } else {
-            const preferredMale: GeminiVoiceId =
+            const preferredMale: VoicePersonaId =
               lockedVoiceOverride && MALE_VOICES.includes(lockedVoiceOverride)
                 ? lockedVoiceOverride
                 : s.voiceId && MALE_VOICES.includes(s.voiceId)
@@ -565,7 +549,7 @@ export default function App() {
                 : MALE_VOICES.includes(globalVoiceId)
                 ? globalVoiceId
                 : 'Charon';
-            const malePool: GeminiVoiceId[] = [
+            const malePool: VoicePersonaId[] = [
               preferredMale,
               ...MALE_VOICES.filter((v) => v !== preferredMale),
             ];
@@ -860,7 +844,7 @@ export default function App() {
     setSegments(
       reel.segments.map((s, idx) => {
         const gen = inferCharacterGender(s.speaker, s.englishText);
-        const assignedVoice: GeminiVoiceId =
+        const assignedVoice: VoicePersonaId =
           gen === 'female'
             ? ['Kore', 'Zephyr'].includes(reel.defaultVoice)
               ? reel.defaultVoice
@@ -932,7 +916,7 @@ export default function App() {
     wavB64Override?: string,
     clipDurOverride?: number,
     isCustomUpload = sourceType === 'upload',
-    preferredLeadVoice?: GeminiVoiceId
+    preferredLeadVoice?: VoicePersonaId
   ): Promise<DubbingSegment[]> => {
     const targetDur = clipDurOverride || durationSecondsRef.current;
 
@@ -954,10 +938,20 @@ export default function App() {
       const windowSec = 30;
       const totalWindows = Math.ceil(targetDur / windowSec);
 
+      const resume = transcriptionResumeRef.current;
       for (let wIdx = 0; wIdx < totalWindows; wIdx++) {
         const offset = wIdx * windowSec;
         const winDur = Math.min(windowSec, targetDur - offset);
         if (winDur < 1.0) break;
+
+        const cachedWindow = resume.windows.get(wIdx);
+        if (cachedWindow) {
+          collectedRawSegs.push(...cachedWindow);
+          setStatusBanner(
+            `Stage 2: Resuming — reusing completed window ${wIdx + 1}/${totalWindows}.`
+          );
+          continue;
+        }
 
         setStatusBanner(
           `Stage 2: Transcribing full video audio (Window ${wIdx + 1}/${totalWindows}: ${Math.round(
@@ -968,27 +962,48 @@ export default function App() {
         await new Promise((r) => setTimeout(r, 0));
         const sliceWav = encodeAudioBufferToWav(fullAudioBuf, 16000, winDur, offset);
         const sliceB64 = arrayBufferToBase64(sliceWav);
+        let result: { ok: boolean; status: number; data: any } | null = null;
 
-        const { ok, status, data } = await safeFetchJson('/api/dubbing/transcribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64: sliceB64,
-            mimeType: 'audio/wav',
-            durationSeconds: winDur,
-            offsetSeconds: offset,
-            sourceLanguage,
-            geminiApiKey: providerConfig.geminiApiKey,
-          }),
-        });
+        for (let attempt = 0; attempt < 6; attempt++) {
+          result = await safeFetchJson('/api/dubbing/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: sliceB64,
+              mimeType: 'audio/wav',
+              durationSeconds: winDur,
+              offsetSeconds: offset,
+              sourceLanguage,
+            }),
+          });
 
-        if (!ok) {
-          throw new Error(data?.error || `Transcription failed with HTTP status ${status}`);
+          if (result.ok) break;
+          const retryable = result.status === 429 || result.status >= 500;
+          if (!retryable || attempt === 5) break;
+
+          const serverDelay = Number(result.data?.retryAfterSeconds);
+          const backoffSeconds = Math.min(90, 5 * Math.pow(2, attempt));
+          const waitSeconds = Number.isFinite(serverDelay) && serverDelay > 0
+            ? Math.min(120, Math.max(serverDelay, backoffSeconds))
+            : backoffSeconds;
+          setStatusBanner(
+            `Groq rate limit/server busy (HTTP ${result.status}). Waiting ${Math.ceil(
+              waitSeconds
+            )}s before retry ${attempt + 2}/6...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
         }
 
-        if (Array.isArray(data?.segments) && data.segments.length > 0) {
-          collectedRawSegs.push(...data.segments);
+        if (!result?.ok) {
+          const detail = result?.data?.error || `Transcription failed with HTTP status ${result?.status || 500}`;
+          throw new Error(
+            `${detail} Completed windows are saved in this session; press Stage 2 again to resume without retranscribing them.`
+          );
         }
+
+        const windowSegments = Array.isArray(result.data?.segments) ? result.data.segments : [];
+        resume.windows.set(wIdx, windowSegments);
+        if (windowSegments.length > 0) collectedRawSegs.push(...windowSegments);
       }
     } else {
       const audioPayload = wavB64Override || extractedWavBase64;
@@ -1002,22 +1017,38 @@ export default function App() {
         )}s video dialogue...`
       );
 
-      const { ok, status, data } = await safeFetchJson('/api/dubbing/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: audioPayload,
-          mimeType: 'audio/wav',
-          durationSeconds: targetDur,
-          offsetSeconds: 0,
-          sourceLanguage,
-          fallbackTranscript,
-          geminiApiKey: providerConfig.geminiApiKey,
-        }),
-      });
+      let result: { ok: boolean; status: number; data: any } | null = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        result = await safeFetchJson('/api/dubbing/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: audioPayload,
+            mimeType: 'audio/wav',
+            durationSeconds: targetDur,
+            offsetSeconds: 0,
+            sourceLanguage,
+            fallbackTranscript,
+          }),
+        });
+        if (result.ok) break;
+        const retryable = result.status === 429 || result.status >= 500;
+        if (!retryable || attempt === 5) break;
+        const serverDelay = Number(result.data?.retryAfterSeconds);
+        const backoffSeconds = Math.min(90, 5 * Math.pow(2, attempt));
+        const waitSeconds = Number.isFinite(serverDelay) && serverDelay > 0
+          ? Math.min(120, Math.max(serverDelay, backoffSeconds))
+          : backoffSeconds;
+        setStatusBanner(
+          `Groq rate limit/server busy (HTTP ${result.status}). Waiting ${Math.ceil(
+            waitSeconds
+          )}s before retry ${attempt + 2}/6...`
+        );
+        await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      }
 
-      if (!ok) {
-        throw new Error(data?.error || `Transcription failed with HTTP status ${status}`);
+      if (!result?.ok) {
+        throw new Error(result?.data?.error || `Transcription failed with HTTP status ${result?.status || 500}`);
       }
 
       if (Array.isArray(data?.segments)) {
@@ -1034,19 +1065,19 @@ export default function App() {
       }
     }
 
-    const speakerVoiceMap = new Map<string, GeminiVoiceId>();
+    const speakerVoiceMap = new Map<string, VoicePersonaId>();
     const speakerGenderMap = new Map<string, 'male' | 'female'>();
-    const primaryMaleVoice: GeminiVoiceId =
+    const primaryMaleVoice: VoicePersonaId =
       preferredLeadVoice && ['Charon', 'Fenrir', 'Puck'].includes(preferredLeadVoice)
         ? preferredLeadVoice
         : ['Charon', 'Fenrir', 'Puck'].includes(globalVoiceId)
         ? globalVoiceId
         : 'Charon';
-    const maleVoicePool: GeminiVoiceId[] = [
+    const maleVoicePool: VoicePersonaId[] = [
       primaryMaleVoice,
-      ...(['Charon', 'Fenrir', 'Puck'] as GeminiVoiceId[]).filter((v) => v !== primaryMaleVoice),
+      ...(['Charon', 'Fenrir', 'Puck'] as VoicePersonaId[]).filter((v) => v !== primaryMaleVoice),
     ];
-    const femaleVoicePool: GeminiVoiceId[] = ['Kore', 'Zephyr'];
+    const femaleVoicePool: VoicePersonaId[] = ['Kore', 'Zephyr'];
     let mIdx = 0;
     let fIdx = 0;
 
@@ -1092,6 +1123,9 @@ export default function App() {
     });
 
     setSegments(nextSegments);
+    if (isCustomUpload && transcriptionResumeRef.current.windows.size > 0) {
+      transcriptionResumeRef.current.windows.clear();
+    }
     setStageStatus((prev) => ({ ...prev, 2: 'completed' }));
     setStatusBanner(
       `Stage 2 Complete: Transcribed ${nextSegments.length} timecoded dialogue segments across the full ${targetDur.toFixed(
@@ -1145,7 +1179,6 @@ export default function App() {
             style: targetStyle,
             sourceLanguage,
             indianDialect: targetDialect,
-            geminiApiKey: providerConfig.geminiApiKey,
             segments: batch.map((s) => ({
               id: s.id,
               startTime: s.startTime,
@@ -1210,6 +1243,10 @@ export default function App() {
     setSourceType('upload');
     setUploadedVideoUrl(objectUrl);
     setUploadedFileName(file.name);
+    const resumeKey = `${file.name}:${file.size}:${file.lastModified}`;
+    if (transcriptionResumeRef.current.key !== resumeKey) {
+      transcriptionResumeRef.current = { key: resumeKey, windows: new Map() };
+    }
     setCurrentTime(0);
     setSourceLanguage('auto');
     setAdaptationStyle('conversational_hinglish');

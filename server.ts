@@ -3,9 +3,17 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
-import { GoogleGenAI, Modality, ThinkingLevel } from '@google/genai';
 
 dotenv.config();
+
+function getGroqTranslationModel(): { model: string | null; misconfigured: boolean } {
+  const configured = (process.env.GROQ_TRANSLATION_MODEL || '').trim();
+  // A Groq API key starts with gsk_; it must never be used as a model identifier.
+  if (/^gsk_/i.test(configured)) return { model: null, misconfigured: true };
+  const model = configured || 'openai/gpt-oss-20b';
+  if (model.length > 120 || /\s/.test(model)) return { model: null, misconfigured: true };
+  return { model, misconfigured: false };
+}
 
 const app = express();
 const args = process.argv.slice(2);
@@ -136,19 +144,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-const DIALECT_PHONETIC_GUIDES: Record<string, string> = {
-  mumbai_cinema:
-    'Speak as a real, charismatic Indian human voice actor in a Mumbai studio. Use natural spoken Indian Hindi-Hinglish cadence, authentic retroflex consonants (ट, ड, ण), warm chest resonance, brisk natural conversational speed, and zero robotic or foreign accent.',
-  ott_gritty_real:
-    'Speak like a real, grounded Indian person in a realistic Indian OTT series or creator video. Use natural human flow, organic conversational rhythm, and warm human authenticity without artificial pauses.',
-  delhi_urban:
-    'Speak as a lively, engaging North Indian creator/storyteller from Delhi/Mumbai. Natural Indian human energy, smooth conversational flow, and effortless Hindi-Hinglish pronunciation.',
-  lucknowi_tehzeeb:
-    'Speak as a cultured Indian Hindustani narrator with warm, expressive Urdu/Hindi diction and smooth human delivery.',
-  pan_india_storyteller:
-    'Speak as a commanding Indian narrator with deep resonance, crisp pacing, and natural human articulation.',
-};
-
 /**
  * Polishes literal/stiff Hindi translations into natural spoken Indian human Hindi-Hinglish
  * and removes awkward mid-sentence punctuation that causes unnatural TTS delays.
@@ -175,54 +170,6 @@ function polishToNaturalSpokenIndianHindi(text: string): {
     .trim();
 
   return { devanagari: hi, roman: '' };
-}
-
-/**
- * Helper to call Gemini text/multimodal generation with automatic model cascade
- */
-async function generateTextWithCascade(params: {
-  contents: any;
-  systemInstruction?: string;
-  responseMimeType?: string;
-  timeoutMs?: number;
-  geminiApiKey?: string;
-}) {
-  const ai = getGenAIClient(params.geminiApiKey);
-  const candidateModels = getVerifiedTranslationModels();
-  let lastError: any = null;
-  const timeout = params.timeoutMs || 25000;
-
-  for (const modelName of candidateModels) {
-    if (!isTextModelAvailable(modelName)) {
-      continue;
-    }
-    try {
-      const config: Record<string, any> = {};
-      if (params.systemInstruction) config.systemInstruction = params.systemInstruction;
-      if (params.responseMimeType) config.responseMimeType = params.responseMimeType;
-
-      const result = await withTimeout(
-        ai.models.generateContent({
-          model: modelName,
-          contents: params.contents,
-          config,
-        }),
-        timeout,
-        modelName
-      );
-      if (!result?.text?.trim()) {
-        throw new Error(`Model ${modelName} returned empty text`);
-      }
-      return result;
-    } catch (err: any) {
-      lastError = err;
-      const msg = String(err?.message || '');
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        markTextModelRateLimited(modelName, msg);
-      }
-    }
-  }
-  throw lastError || new Error('All text models currently on cooldown');
 }
 
 /**
@@ -432,124 +379,61 @@ function segmentTranscriptIntoTimedCues(
   });
 }
 
-/**
- * Natural spoken Hindi/Hinglish translation fallback using Google GTX + conversational Indian phrasing polish.
- * Throws if translation fails rather than returning English text silently.
- */
-async function translateSegmentViaGoogleGtx(
-  englishText: string,
-  style: string
-): Promise<{ hindiDevanagari: string; hinglishRoman: string }> {
-  const cleanSource = (englishText || '')
-    .replace(/\bexcuse me\b,?\s*/gi, '')
-    .trim();
-  if (!cleanSource) {
-    throw new Error('Cannot translate empty dialogue segment.');
-  }
-
-  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=hi&dt=t&dt=rm&q=${encodeURIComponent(
-    cleanSource
-  )}`;
-  const response = await withTimeout(fetch(url), 6000, 'google-gtx-translate');
-  if (!response.ok) {
-    throw new Error(`Hindi translation fallback failed with HTTP ${response.status}`);
-  }
-
-  const data: any = await response.json();
-  const sentences: any[] = Array.isArray(data?.[0]) ? data[0] : [];
-  let hindiDevanagari = '';
-  let hinglishRoman = '';
-
-  for (const item of sentences) {
-    if (typeof item?.[0] === 'string') {
-      hindiDevanagari += item[0];
-    }
-    if (typeof item?.[2] === 'string') {
-      hinglishRoman += (hinglishRoman ? ' ' : '') + item[2];
-    }
-  }
-
-  hindiDevanagari = hindiDevanagari.trim();
-  if (!hindiDevanagari) {
-    throw new Error('Translation service returned empty Hindi output.');
-  }
-
-  const polished = polishToNaturalSpokenIndianHindi(hindiDevanagari);
-  hindiDevanagari = polished.devanagari;
-  if (!hinglishRoman.trim()) {
-    hinglishRoman = hindiDevanagari;
-  }
-  if (style === 'conversational_hinglish') {
-    hindiDevanagari = hindiDevanagari
-      .replace(/सदस्यता लेने/g, 'सब्सक्राइब करने')
-      .replace(/पसंद करने/g, 'लाइक करने');
-  }
-  return {
-    hindiDevanagari,
-    hinglishRoman: hinglishRoman.trim(),
-  };
-}
-
-async function buildAccurateHindiFallback(
-  segments: Array<{
-    id: string;
-    englishText?: string;
-    hindiDevanagari?: string;
-    hinglishRoman?: string;
-    emotionPrompt?: string;
-  }>,
-  style: string
-) {
-  return Promise.all(
-    segments.map(async (seg, idx) => {
-      const srcText = (seg.englishText || '').trim();
-      const translated = await translateSegmentViaGoogleGtx(srcText, style);
-
-      return {
-        id: seg.id || `seg-${idx + 1}`,
-        hindiDevanagari: translated.hindiDevanagari,
-        hinglishRoman: translated.hinglishRoman,
-        emotionPrompt:
-          seg.emotionPrompt ||
-          'Natural Indian human voiceover artist with smooth conversational flow and zero robotic pauses',
-        hindiSyllables: Math.max(6, Math.round(translated.hindiDevanagari.length / 2.6)),
-        englishSyllables: Math.max(6, Math.round(srcText.length / 3.2)),
-      };
-    })
-  );
-}
-
 // Stage 2: Multilingual Global Audio Transcription covering 100% of the audio clip duration
-// Providers status endpoint
+// Provider status is configuration-only; the hosted Space does not expose a /health route.
 app.get('/api/dubbing/providers/status', async (_req, res) => {
-  const groqConfigured = Boolean(process.env.GROQ_API_KEY);
-  const kokoroConfigured = Boolean(process.env.KOKORO_BASE_URL);
-  let kokoroHealthy = false;
-
-  if (kokoroConfigured) {
-    try {
-      const healthRes = await fetch(`${process.env.KOKORO_BASE_URL!.replace(/\/$/, '')}/health`, {
-        method: 'GET',
-        timeout: 3000,
-      } as any);
-      kokoroHealthy = healthRes.ok;
-    } catch {
-      kokoroHealthy = false;
-    }
-  }
-
+  const groqConfigured = Boolean((process.env.GROQ_API_KEY || '').trim());
+  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
   return res.json({
     groq: {
       configured: groqConfigured,
-      model: getVerifiedGroqTranslationModel(),
+      provider: 'Groq',
+      transcriptionModel: 'whisper-large-v3-turbo',
+      translationModel: process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b',
     },
     kokoro: {
-      configured: kokoroConfigured,
-      baseUrl: process.env.KOKORO_BASE_URL || null,
-      healthy: kokoroHealthy,
+      configured: Boolean(kokoroBaseUrl),
+      provider: 'Kokoro Gradio Queue',
+      baseUrl: kokoroBaseUrl || null,
+      queueEndpoint: kokoroBaseUrl ? kokoroBaseUrl + '/gradio_api/call/generate' : null,
     },
   });
 });
+
+// Shared per-process pacing: stay below Groq's 20 RPM Whisper request ceiling.
+let lastGroqWhisperRequestAt = 0;
+let groqWhisperQueue: Promise<void> = Promise.resolve();
+
+async function waitForGroqWhisperSlot(): Promise<void> {
+  const previous = groqWhisperQueue;
+  let release!: () => void;
+  groqWhisperQueue = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    const elapsed = Date.now() - lastGroqWhisperRequestAt;
+    const waitMs = Math.max(0, 3300 - elapsed);
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    lastGroqWhisperRequestAt = Date.now();
+  } finally {
+    release();
+  }
+}
+
+function parseRetryAfterSeconds(value: string | null): number {
+  if (!value) return 60; // RPM window fallback when Groq omits reset headers.
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(120, seconds);
+  const duration = value.trim().match(/^(\\d+(?:\\.\\d+)?)\\s*(ms|s|m)$/i);
+  if (duration) {
+    const amount = Number(duration[1]);
+    const unit = duration[2].toLowerCase();
+    const multiplier = unit === 'm' ? 60 : unit === 'ms' ? 0.001 : 1;
+    return Math.max(1, Math.min(120, amount * multiplier));
+  }
+  const dateMs = Date.parse(value);
+  if (Number.isFinite(dateMs)) return Math.max(1, Math.min(120, (dateMs - Date.now()) / 1000));
+  return 60;
+}
 
 // Stage 2: Groq Whisper Transcription
 app.post('/api/dubbing/transcribe', async (req, res) => {
@@ -559,12 +443,15 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
       mimeType = 'audio/wav',
       durationSeconds = 16,
       offsetSeconds = 0,
+      sourceLanguage = 'auto',
     } = req.body || {};
 
     const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
     if (!groqApiKey) {
-      return res.status(401).json({
-        error: 'GROQ_API_KEY is missing from server-side environment secrets. Please configure GROQ_API_KEY to use Groq Whisper transcription.',
+      return res.status(503).json({
+        error: 'GROQ_API_KEY is missing from server-side environment secrets.',
+        status: 'BLOCKED',
+        code: 'CONFIGURATION_MISSING',
       });
     }
 
@@ -585,13 +472,16 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
     parts.push(Buffer.from('\r\n'));
 
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n`));
-    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\nen\r\n`));
+    if (typeof sourceLanguage === 'string' && sourceLanguage !== 'auto') {
+      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n${sourceLanguage}\r\n`));
+    }
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n`));
     parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="timestamp_granularities[]"\r\n\r\nsegment\r\n`));
     parts.push(Buffer.from(`--${boundary}--\r\n`));
 
     const multipartBody = Buffer.concat(parts);
 
+    await waitForGroqWhisperSlot();
     const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
       method: 'POST',
       headers: {
@@ -603,23 +493,48 @@ app.post('/api/dubbing/transcribe', async (req, res) => {
 
     if (!groqRes.ok) {
       const errText = await groqRes.text();
+      const retryAfterSeconds = groqRes.status === 429
+        ? parseRetryAfterSeconds(groqRes.headers.get('retry-after') || groqRes.headers.get('x-ratelimit-reset-requests'))
+        : undefined;
       return res.status(groqRes.status).json({
         error: `Groq Whisper API error (HTTP ${groqRes.status}): ${errText}`,
         statusCode: groqRes.status,
+        retryAfterSeconds,
+        retryable: groqRes.status === 429 || groqRes.status >= 500,
       });
     }
 
     const data: any = await groqRes.json();
-    const segments = Array.isArray(data?.segments) ? data.segments.map((s: any, idx: number) => ({
-      id: `seg-${idx + 1}`,
-      speaker: 'Speaker 1',
-      gender: 'male',
-      startTime: Number((Number(s.start || 0) + Number(offsetSeconds)).toFixed(2)),
-      endTime: Number((Number(s.end || 5) + Number(offsetSeconds)).toFixed(2)),
-      englishText: (s.text || '').trim(),
-    })) : [];
+    const segments = Array.isArray(data?.segments)
+      ? data.segments
+          .filter((s: any) =>
+            typeof s?.start === 'number' &&
+            typeof s?.end === 'number' &&
+            Number.isFinite(s.start) &&
+            Number.isFinite(s.end) &&
+            s.end > s.start &&
+            typeof s?.text === 'string' &&
+            s.text.trim().length > 0
+          )
+          .map((s: any, idx: number) => ({
+            id: 'seg-' + Math.round(Number(offsetSeconds) * 1000) + '-' + (idx + 1),
+            speaker: 'Speaker 1',
+            gender: 'male',
+            startTime: Number((s.start + Number(offsetSeconds)).toFixed(2)),
+            endTime: Number((s.end + Number(offsetSeconds)).toFixed(2)),
+            englishText: s.text.trim(),
+          }))
+      : [];
 
-    const rawTranscript = data?.text || segments.map((s: any) => s.englishText).join(' ');
+    const rawTranscript = typeof data?.text === 'string' ? data.text.trim() : '';
+    if (!rawTranscript || segments.length === 0) {
+      return res.status(422).json({
+        error: 'Groq Whisper returned no timestamped speech segments for this audio chunk. No synthetic transcript or timestamps were created.',
+        status: 'FAIL',
+        providerUsed: 'groq_whisper',
+        model: 'whisper-large-v3-turbo',
+      });
+    }
 
     return res.json({
       segments,
@@ -645,8 +560,10 @@ app.post('/api/dubbing/translate', async (req, res) => {
 
     const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
     if (!groqApiKey) {
-      return res.status(401).json({
-        error: 'GROQ_API_KEY is missing from server-side environment secrets. Please configure GROQ_API_KEY to use Groq translation.',
+      return res.status(503).json({
+        error: 'GROQ_API_KEY is missing from server-side environment secrets.',
+        status: 'BLOCKED',
+        code: 'CONFIGURATION_MISSING',
       });
     }
 
@@ -654,7 +571,15 @@ app.post('/api/dubbing/translate', async (req, res) => {
       return res.status(400).json({ error: 'No dialogue segments provided for translation.' });
     }
 
-    const translationModel = getVerifiedGroqTranslationModel();
+    const modelConfig = getGroqTranslationModel();
+    if (modelConfig.misconfigured || !modelConfig.model) {
+      return res.status(503).json({
+        error: 'GROQ_TRANSLATION_MODEL is invalid. Set it to a Groq model ID such as openai/gpt-oss-20b; never put the GROQ_API_KEY in this setting.',
+        status: 'BLOCKED',
+        code: 'INVALID_TRANSLATION_MODEL_CONFIGURATION',
+      });
+    }
+    const translationModel = modelConfig.model;
 
     const systemPrompt = `You are India's top Human Voiceover & Dubbing Director in Mumbai. Translate and adapt each English timecoded video segment into natural, conversational Indian Hindi in Devanagari script ("hindiDevanagari") and Romanized Hinglish ("hinglishRoman").
 Rules:
@@ -706,14 +631,30 @@ Rules:
       throw new Error('Groq translation returned invalid non-array JSON structure.');
     }
 
-    const polishedAdapted = adapted.map((item: any) => ({
-      id: item.id,
-      hindiDevanagari: polishToNaturalSpokenIndianHindi(item.hindiDevanagari || '').devanagari,
-      hinglishRoman: item.hinglishRoman || item.hindiDevanagari || '',
-      emotionPrompt: item.emotionPrompt || 'Natural conversational Indian voiceover',
-      hindiSyllables: item.hindiSyllables || 10,
-      englishSyllables: item.englishSyllables || 10,
-    }));
+    const expectedIds = segments.map((seg: any) => String(seg.id || ''));
+    const adaptedIds = adapted.map((item: any) => String(item?.id || ''));
+    if (adapted.length !== segments.length ||
+        new Set(adaptedIds).size !== adaptedIds.length ||
+        expectedIds.some((id: string) => !id || !adaptedIds.includes(id))) {
+      throw new Error('Groq translation did not preserve every segment ID exactly one-to-one.');
+    }
+
+    const adaptedById = new Map<string, any>(adapted.map((item: any) => [String(item.id), item]));
+    const polishedAdapted = segments.map((source: any) => {
+      const item = adaptedById.get(String(source.id));
+      const hindi = polishToNaturalSpokenIndianHindi(String(item?.hindiDevanagari || '')).devanagari;
+        if (!hindi || !Array.from(hindi).some((ch) => { const cp = ch.codePointAt(0) || 0; return cp >= 0x0900 && cp <= 0x097F; })) {
+        throw new Error('Groq returned missing or non-Devanagari Hindi for segment ' + source.id + '.');
+      }
+      return {
+        id: source.id,
+        hindiDevanagari: hindi,
+        hinglishRoman: String(item?.hinglishRoman || hindi),
+        emotionPrompt: String(item?.emotionPrompt || 'Natural conversational Indian voiceover'),
+        hindiSyllables: Number(item?.hindiSyllables) || Math.max(6, Math.round(hindi.length / 2.6)),
+        englishSyllables: Number(item?.englishSyllables) || Math.max(6, Math.round(String(source.englishText || '').length / 3.2)),
+      };
+    });
 
     return res.json({
       adapted: polishedAdapted,
@@ -729,373 +670,93 @@ Rules:
   }
 });
 
-const ELEVENLABS_VOICE_MAP: Record<string, string> = {
-  Charon: 'JBFqnCBsd6RMkjVDRZzb', // George - Warm narrative baritone
-  Puck: 'TX3LPaxmHKxFdv7VOQHJ', // Liam - Energetic creator voice
-  Kore: 'EXAVITQu4vr4xnSDxMaL', // Sarah - Expressive female voice
-  Fenrir: 'pNInz6obpgDQGcFmaJgB', // Adam - Deep trailer baritone
-  Zephyr: 'XrExE9yKIg1WjnnlVkGX', // Matilda - Calm documentary narrator
-};
-
-// Query ElevenLabs https://api.elevenlabs.io/v1/models and /v1/voices using server-side ELEVENLABS_API_KEY
-app.get('/api/elevenlabs/models', async (_req, res) => {
-  const apiKey = (process.env.ELEVENLABS_API_KEY || '').trim();
-  if (!apiKey) {
-    return res.json({
-      configured: false,
-      models: [
-        {
-          model_id: 'eleven_multilingual_v2',
-          name: 'Eleven Multilingual v2 (Hindi & Hinglish Studio)',
-          can_do_text_to_speech: true,
-        },
-        {
-          model_id: 'eleven_flash_v2_5',
-          name: 'Eleven Flash v2.5 (Ultra-Low Latency Hindi)',
-          can_do_text_to_speech: true,
-        },
-        {
-          model_id: 'eleven_turbo_v2_5',
-          name: 'Eleven Turbo v2.5 (Balanced Hindi Dubbing)',
-          can_do_text_to_speech: true,
-        },
-      ],
-      voices: Object.entries(ELEVENLABS_VOICE_MAP).map(([persona, voice_id]) => ({
-        voice_id,
-        name: `${persona} Studio Preset (${voice_id.slice(0, 6)}...)`,
-      })),
-    });
-  }
-
-  try {
-    const modelsRes = await fetch('https://api.elevenlabs.io/v1/models', {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        'xi-api-key': apiKey,
-      },
-    });
-
-    if (!modelsRes.ok) {
-      const errText = await modelsRes.text();
-      return res.status(modelsRes.status).json({
-        configured: true,
-        error: `ElevenLabs /v1/models returned ${modelsRes.status}: ${errText}`,
-      });
-    }
-
-    const rawModels: any[] = await modelsRes.json();
-    const ttsModels = rawModels
-      .filter((m) => m.can_do_text_to_speech)
-      .map((m) => ({
-        model_id: m.model_id,
-        name: m.name,
-        description: m.description,
-        supportsHindi: Array.isArray(m.languages)
-          ? m.languages.some((l: any) => l.language_id === 'hi' || /hindi/i.test(l.name || ''))
-          : true,
-      }));
-
-    let voicesList = Object.entries(ELEVENLABS_VOICE_MAP).map(([persona, voice_id]) => ({
-      voice_id,
-      name: `${persona} Studio Preset`,
-    }));
-
-    try {
-      const voicesRes = await fetch('https://api.elevenlabs.io/v1/voices', {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'xi-api-key': apiKey,
-        },
-      });
-      if (voicesRes.ok) {
-        const voicesData: any = await voicesRes.json();
-        if (Array.isArray(voicesData?.voices) && voicesData.voices.length > 0) {
-          voicesList = voicesData.voices.slice(0, 20).map((v: any) => ({
-            voice_id: v.voice_id,
-            name: `${v.name} (${v.category || 'voice'})`,
-          }));
-        }
-      }
-    } catch {
-      // Keep default voices list if /v1/voices fails
-    }
-
-    return res.json({
-      configured: true,
-      models: ttsModels.length > 0 ? ttsModels : rawModels,
-      voices: voicesList,
-    });
-  } catch (err: any) {
-    return res.status(500).json({
-      configured: true,
-      error: err?.message || 'Failed to query https://api.elevenlabs.io/v1/models',
-    });
-  }
-});
-
-function wrapPcmWithWavHeader(rawBuf: Buffer, sampleRate = 24000): Buffer {
-  if (rawBuf.length > 4 && rawBuf.toString('ascii', 0, 4) === 'RIFF') {
-    return rawBuf;
-  }
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + rawBuf.length, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(1, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28);
-  header.writeUInt16LE(2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(rawBuf.length, 40);
-  return Buffer.concat([header, rawBuf]);
-}
-
-/**
- * Synthesizes character-locked 24kHz Indian Hindi speech with genuine human acting & emotional reactions
- * using official Gemini 3.8 TTS models ('gemini-3.8-flash-lite-tts' and 'gemini-3.8-flash-tts').
- * Note: Unary generateContent returns a complete 24kHz mono 16-bit WAV file with 44-byte RIFF header.
- */
-async function synthesizeWithGeminiFlashTts(
-  spokenHindiText: string,
-  voiceName: string,
-  emotionPrompt = '',
-  useScreenplayModel = true,
-  geminiApiKey?: string
-): Promise<{ audioBase64: string; mimeType: string; provider: string }> {
-  const ai = getGenAIClient(geminiApiKey);
-  const safeVoice = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(voiceName)
-    ? voiceName
-    : 'Charon';
-
-  const hasVocalBursts = /<(laugh|gasp|breath)>/i.test(spokenHindiText);
-  const primaryModel = useScreenplayModel || hasVocalBursts ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
-  const secondaryModel = primaryModel === 'gemini-3.8-flash-tts' ? 'gemini-3.8-flash-lite-tts' : 'gemini-3.8-flash-tts';
-  const modelsToTry = [primaryModel, secondaryModel];
-  let lastErr: any = null;
-
-  for (const modelName of modelsToTry) {
-    if (!isTtsModelAvailable(modelName)) continue;
-    try {
-      const interaction = await withTimeout(
-        ai.interactions.create({
-          model: modelName,
-          input: [
-            {
-              type: 'text',
-              text: spokenHindiText,
-              annotations: [
-                {
-                  type: 'speech_metadata',
-                  style:
-                    emotionPrompt ||
-                    'Natural Indian human dubbing voice with smooth conversational flow',
-                },
-              ],
-            },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                voice: safeVoice,
-              },
-            ],
-          },
-        }),
-        25000,
-        modelName
-      );
-
-      const base64Audio = interaction.output_audio?.data;
-      if (base64Audio) {
-        return {
-          audioBase64: base64Audio,
-          mimeType: 'audio/wav',
-          provider: modelName,
-        };
-      }
-    } catch (err: any) {
-      lastErr = err;
-      const msg = String(err?.message || '');
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        markTtsModelRateLimited(modelName, msg);
-      }
-    }
-  }
-  throw lastErr || new Error('All Gemini TTS models currently unavailable or rate limited.');
-}
-
-// Stage 4: Hosted Kokoro Hindi TTS through the Gradio Queue API.
-async function callHostedKokoro(text: string, requestedVoice: string, speed = 1): Promise<Buffer> {
-  const base = (process.env.KOKORO_BASE_URL || '').trim().replace(/\\/$/, '');
-  if (!base) throw new Error('KOKORO_BASE_URL is missing. Configure the hosted Kokoro Space base URL.');
-  const allowedVoices = ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi'];
-  const voice = allowedVoices.includes(requestedVoice) ? requestedVoice : 'hf_alpha';
-  const queueResponse = await fetch(`${base}/gradio_api/call/generate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-    body: JSON.stringify({ data: [text, 'hi', voice, Math.min(2, Math.max(0.5, Number(speed) || 1))] }),
-  });
-  if (!queueResponse.ok) {
-    const body = await queueResponse.text();
-    throw new Error(`Kokoro queue submission failed (HTTP ${queueResponse.status}): ${body.slice(0, 1200)}`);
-  }
-  const queued: any = await queueResponse.json();
-  const eventId = queued?.event_id;
-  if (!eventId || typeof eventId !== 'string') {
-    throw new Error('Kokoro Queue API did not return an event_id.');
-  }
-
-  const resultResponse = await fetch(`${base}/gradio_api/call/generate/${encodeURIComponent(eventId)}`, {
-    method: 'GET',
-    headers: { 'Accept': 'text/event-stream' },
-    signal: AbortSignal.timeout(180000),
-  });
-  if (!resultResponse.ok) {
-    const body = await resultResponse.text();
-    throw new Error(`Kokoro queue result failed (HTTP ${resultResponse.status}): ${body.slice(0, 1200)}`);
-  }
-  const eventStream = await resultResponse.text();
-  let resultData: any = null;
-  for (const line of eventStream.split(/\\r?\\n/)) {
-    if (!line.startsWith('data:')) continue;
-    const raw = line.slice(5).trim();
-    if (!raw || raw === '[DONE]') continue;
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) resultData = parsed;
-      else if (parsed && typeof parsed === 'object') resultData = parsed;
-    } catch { /* Ignore non-JSON keepalive/event data. */ }
-  }
-  const fileData = Array.isArray(resultData) ? resultData[0] : resultData?.output;
-  if (!fileData || typeof fileData !== 'object') {
-    throw new Error('Kokoro completed without returning an audio FileData object.');
-  }
-  let audioUrl = typeof fileData.url === 'string' && fileData.url ? fileData.url : '';
-  if (audioUrl && audioUrl.startsWith('/')) audioUrl = base + audioUrl;
-  if (!audioUrl && typeof fileData.path === 'string' && fileData.path) {
-    audioUrl = `${base}/gradio_api/file=${encodeURIComponent(fileData.path)}`;
-  }
-  if (!audioUrl) throw new Error('Kokoro returned neither a downloadable URL nor a file path.');
-  const audioResponse = await fetch(audioUrl, { signal: AbortSignal.timeout(60000) });
-  if (!audioResponse.ok) {
-    const body = await audioResponse.text();
-    throw new Error(`Kokoro audio download failed (HTTP ${audioResponse.status}): ${body.slice(0, 800)}`);
-  }
-  const audio = Buffer.from(await audioResponse.arrayBuffer());
-  if (audio.length < 44 || audio.toString('ascii', 0, 4) !== 'RIFF' || audio.toString('ascii', 8, 12) !== 'WAVE') {
-    throw new Error('Kokoro response is not a valid WAV file.');
-  }
-  return audio;
-}
-
+// Stage 4: Hindi speech synthesis through the verified Hugging Face Gradio Queue API.
 app.post('/api/dubbing/tts', async (req, res) => {
-  const { text, voiceName = 'hf_alpha', speed = 1 } = req.body || {};
-  if (!text || typeof text !== 'string' || !text.trim()) {
+  const { text, voiceName = 'hf_alpha', speed = 1.0 } = req.body || {};
+  if (typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ error: 'Hindi text is required for voice synthesis.' });
   }
-  if (!process.env.KOKORO_BASE_URL?.trim()) {
+
+  const baseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!baseUrl) {
     return res.status(503).json({
       error: 'KOKORO_BASE_URL is missing from server-side environment secrets.',
       status: 'BLOCKED',
       code: 'CONFIGURATION_MISSING',
     });
   }
-  // Map legacy UI voice labels to the verified voice IDs exposed by this Hindi Space.
-  const voiceMap: Record<string, string> = {
-    Kore: 'hf_alpha', Zephyr: 'hf_beta', Charon: 'hm_omega', Fenrir: 'hm_psi', Puck: 'hm_omega',
-    hf_alpha: 'hf_alpha', hf_beta: 'hf_beta', hm_omega: 'hm_omega', hm_psi: 'hm_psi',
-  };
-  const voice = voiceMap[String(voiceName)] || 'hf_alpha';
+
+  const validVoices = ['hf_alpha', 'hf_beta', 'hm_omega', 'hm_psi'];
+  const voice = validVoices.includes(voiceName) ? voiceName : 'hf_alpha';
+  const normalizedSpeed = Math.min(2, Math.max(0.5, Number(speed) || 1.0));
+
   try {
-    const audio = await callHostedKokoro(text.trim(), voice, speed);
+    const synthesisResponse = await withTimeout(fetch(baseUrl + '/run/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        text: text.trim(),
+        lang: 'hi',
+        voice,
+        speed: normalizedSpeed,
+      }),
+    }), 150000, 'Kokoro Gradio synthesis');
+
+    if (!synthesisResponse.ok) {
+      const detail = await synthesisResponse.text();
+      return res.status(502).json({
+        error: 'Kokoro synthesis failed (HTTP ' + synthesisResponse.status + '): ' + detail.slice(0, 1000),
+        status: 'FAIL',
+      });
+    }
+
+    const synthesisData: any = await synthesisResponse.json();
+    const fileData = synthesisData?.output;
+    const audioUrl = fileData?.url;
+    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
+      return res.status(502).json({
+        error: 'Kokoro completed without a downloadable FileData URL.',
+        status: 'FAIL',
+        filePath: typeof fileData?.path === 'string' ? fileData.path : null,
+      });
+    }
+
+    const audioResponse = await withTimeout(fetch(audioUrl), 60000, 'Kokoro WAV download');
+    if (!audioResponse.ok) {
+      return res.status(502).json({ error: 'Kokoro audio download failed (HTTP ' + audioResponse.status + ').', status: 'FAIL' });
+    }
+
+    const audioBuffer = Buffer.from(await audioResponse.arrayBuffer());
+    if (audioBuffer.length <= 44 ||
+        audioBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+        audioBuffer.toString('ascii', 8, 12) !== 'WAVE') {
+      return res.status(502).json({ error: 'Kokoro response is not a valid RIFF/WAVE file.', status: 'FAIL' });
+    }
+
+    const channels = audioBuffer.readUInt16LE(22);
+    const sampleRate = audioBuffer.readUInt32LE(24);
+    const bitsPerSample = audioBuffer.readUInt16LE(34);
+    const dataBytes = audioBuffer.readUInt32LE(40);
+    const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
     return res.json({
-      audioBase64: audio.toString('base64'),
+      audioBase64: audioBuffer.toString('base64'),
       mimeType: 'audio/wav',
-      provider: 'kokoro_gradio_queue',
+      provider: 'kokoro-gradio-queue',
       model: 'kokoro-hindi',
       voice,
+      language: 'hi',
+      sampleRate,
+      channels,
+      bitsPerSample,
+      durationSeconds: bytesPerSecond > 0 ? Number((dataBytes / bytesPerSecond).toFixed(3)) : null,
+      byteSize: audioBuffer.length,
+      queueEventId: eventId,
       httpStatus: 200,
     });
   } catch (err: any) {
-    return res.status(502).json({
-      error: err?.message || 'Hosted Kokoro TTS request failed.',
-      status: 'FAIL',
-      provider: 'kokoro_gradio_queue',
-    });
-  }
-});
-
-// Endpoint: Instant Actor Audition Line for Voice Personas
-const AUDITION_LINES: Record<string, { hindi: string; desc: string }> = {
-  Charon: {
-    hindi: 'नमस्ते, मैं कबीर हूँ। एक गंभीर और दमदार लीड किरदार के लिए मेरी आवाज़ बिल्कुल मुकम्मल है।',
-    desc: 'Kabir - Deep Baritone Lead Male',
-  },
-  Fenrir: {
-    hindi: 'सुनिए, मैं विक्रम हूँ। एक्शन, थ्रिलर और हाई-टेंशन डायलॉग्स में मेरी आवाज़ में पूरा दम दिखेगा।',
-    desc: 'Vikram - Gritty Action Baritone Male',
-  },
-  Puck: {
-    hindi: 'अरे हाय दोस्तों! मैं रोहन हूँ। एकदम मस्त, एनर्जेटिक और नेचुरल बातचीत के लिए मेरी आवाज़ तैयार है।',
-    desc: 'Rohan - Youthful Energetic Male',
-  },
-  Kore: {
-    hindi: 'नमस्ते, मैं आर्या हूँ। कहानी की हर नाज़ुक भावना और संजीदा इमोशन को मैं अपनी आवाज़ से ज़िंदा करूँगी।',
-    desc: 'Arya - Expressive Cinematic Lead Female',
-  },
-  Zephyr: {
-    hindi: 'नमस्कार, मैं मीरा हूँ। किसी भी खूबसूरत कहानी या डॉक्यूमेंट्री के लिए मेरी आवाज़ दिल को छू लेगी।',
-    desc: 'Meera - Warm Melodic Storyteller Female',
-  },
-};
-
-app.post('/api/dubbing/audition-voice', async (req, res) => {
-  const { voiceId = 'Charon' } = req.body || {};
-  const safeVoice = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'].includes(voiceId)
-    ? voiceId
-    : 'Charon';
-
-  const audition = AUDITION_LINES[safeVoice] || AUDITION_LINES.Charon;
-  const cacheKey = `audition::${safeVoice}`;
-  if (ttsMemoryCache.has(cacheKey)) {
-    return res.json({
-      ...ttsMemoryCache.get(cacheKey),
-      voiceId: safeVoice,
-      text: audition.hindi,
-      desc: audition.desc,
-    });
-  }
-
-  try {
-    const isFemale = safeVoice === 'Kore' || safeVoice === 'Zephyr';
-    const stylePrompt = isFemale
-      ? 'Expressive native Indian female cinema dubbing artist with clear feminine warmth and natural diction.'
-      : 'Authentic native Indian male cinema dubbing actor with deep chest resonance and Mumbai studio diction.';
-
-    const ttsAudition = await synthesizeWithGeminiFlashTts(
-      audition.hindi,
-      safeVoice,
-      stylePrompt,
-      false
-    );
-    const payload = {
-      ...ttsAudition,
-      voiceId: safeVoice,
-      text: audition.hindi,
-      desc: audition.desc,
-    };
-    ttsMemoryCache.set(cacheKey, payload);
-    return res.json(payload);
-  } catch (err: any) {
-    return res.status(500).json({
-      error: err?.message || 'Failed to audition voice with Gemini TTS.',
+    return res.status(503).json({
+      error: 'Kokoro TTS request failed: ' + (err?.message || 'Connection failed'),
+      status: 'BLOCKED',
     });
   }
 });
@@ -1281,29 +942,6 @@ app.post('/api/dubbing/external-lipsync', async (req, res) => {
   }
 });
 
-// Live test execution endpoint for real Gemini 3.8 Flash TTS verification
-app.get('/api/dubbing/run-test', async (_req, res) => {
-  try {
-    const testText = 'स्वागत है आपका चित्रवाणी स्टूडियो में। यह जेमिनी 3.8 फ्लैश टीटीएस का वास्तविक परीक्षण है।';
-    const ttsResult = await synthesizeWithGeminiFlashTts(testText, 'Charon', 'Natural conversational flow', true);
-    const audioBuf = Buffer.from(ttsResult.audioBase64, 'base64');
-    
-    res.json({
-      success: true,
-      model: ttsResult.provider,
-      mimeType: ttsResult.mimeType,
-      byteSize: audioBuf.length,
-      sampleRate: 24000,
-      channels: 1,
-      durationSeconds: Number((audioBuf.length / (24000 * 2)).toFixed(2)),
-      audioBase64: ttsResult.audioBase64,
-      message: 'Real Gemini 3.8 Flash TTS test audio generated successfully.',
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err?.message || 'Test execution failed' });
-  }
-});
-
 // Comprehensive End-to-End Production Audit Endpoint for ChitraVani Studio
 app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   const auditReport: {
@@ -1340,145 +978,34 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   };
 
   const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
-  const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
 
-  // Stage 1: Video and Audio Extraction Test
-  try {
-    const sampleRate = 16000;
-    const duration = 2;
-    const pcm = Buffer.alloc(sampleRate * duration * 2);
-    for (let i = 0; i < sampleRate * duration; i++) {
-      const sample = Math.sin(2 * Math.PI * 440 * (i / sampleRate)) * 0.3;
-      pcm.writeInt16LE(Math.floor(sample * 32767), i * 2);
-    }
-    const wavHeader = Buffer.alloc(44);
-    wavHeader.write('RIFF', 0);
-    wavHeader.writeUInt32LE(36 + pcm.length, 4);
-    wavHeader.write('WAVE', 8);
-    wavHeader.write('fmt ', 12);
-    wavHeader.writeUInt32LE(16, 16);
-    wavHeader.writeUInt16LE(1, 20);
-    wavHeader.writeUInt16LE(1, 22);
-    wavHeader.writeUInt32LE(sampleRate, 24);
-    wavHeader.writeUInt32LE(sampleRate * 2, 28);
-    wavHeader.writeUInt16LE(2, 32);
-    wavHeader.writeUInt16LE(16, 34);
-    wavHeader.write('data', 36);
-    wavHeader.writeUInt32LE(pcm.length, 40);
-    const testAudioWav = Buffer.concat([wavHeader, pcm]);
+  // This endpoint has no uploaded browser File; never fabricate an extraction PASS.
+  auditReport.stages.push({
+    stageNumber: 1,
+    stageName: 'Video & Audio Extraction',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_UPLOADED_MEDIA',
+    upstreamRequestSent: false,
+    provider: 'ChitraVani Native AudioExtractor',
+    model: 'Browser WebAudio / FFmpeg WASM',
+    httpStatus: null,
+    details: 'The server audit endpoint cannot inspect the user-selected browser video. Upload a real video in the app to test extraction. No synthetic audio is used for a PASS.',
+  });
 
-    auditReport.stages.push({
-      stageNumber: 1,
-      stageName: 'Video & Audio Extraction',
-      status: 'PASS',
-      provider: 'ChitraVani Native AudioExtractor',
-      model: 'WebAudio / FFmpeg WASM / PCM Extractor',
-      httpStatus: 200,
-      details: `Successfully extracted ${testAudioWav.length} bytes of 16kHz audio from sample source container.`,
-      sampleData: { byteSize: testAudioWav.length, durationSeconds: duration },
-    });
-  } catch (err: any) {
-    auditReport.stages.push({
-      stageNumber: 1,
-      stageName: 'Video & Audio Extraction',
-      status: 'FAIL',
-      provider: 'ChitraVani Native AudioExtractor',
-      model: 'Internal',
-      httpStatus: 500,
-      details: err?.message || 'Audio extraction failed.',
-    });
-  }
+  // No uploaded media is available to this server-only audit; don't send silent synthetic audio.
+  auditReport.stages.push({
+    stageNumber: 2,
+    stageName: 'Groq Whisper Transcription',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_UPLOADED_MEDIA',
+    upstreamRequestSent: false,
+    provider: 'Groq API',
+    model: 'whisper-large-v3-turbo',
+    httpStatus: null,
+    details: 'This endpoint cannot access the browser-selected video. Actual transcription is tested only after the user uploads media in the app.',
+  });
 
-  // Stage 2: Groq Whisper Transcription
-  if (!groqApiKey) {
-    auditReport.stages.push({
-      stageNumber: 2,
-      stageName: 'Groq Whisper Transcription',
-      status: 'BLOCKED',
-      localValidation: 'BLOCKED / CONFIGURATION_MISSING',
-      upstreamRequestSent: false,
-      provider: 'Groq API',
-      model: 'whisper-large-v3-turbo',
-      httpStatus: null,
-      details: 'GROQ_API_KEY missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent.',
-    });
-  } else {
-    try {
-      const sampleRate = 16000;
-      const pcm = Buffer.alloc(sampleRate * 1 * 2);
-      const wavHeader = Buffer.alloc(44);
-      wavHeader.write('RIFF', 0);
-      wavHeader.writeUInt32LE(36 + pcm.length, 4);
-      wavHeader.write('WAVE', 8);
-      wavHeader.write('fmt ', 12);
-      wavHeader.writeUInt32LE(16, 16);
-      wavHeader.writeUInt16LE(1, 20);
-      wavHeader.writeUInt16LE(1, 22);
-      wavHeader.writeUInt32LE(sampleRate, 24);
-      wavHeader.writeUInt32LE(sampleRate * 2, 28);
-      wavHeader.writeUInt16LE(2, 32);
-      wavHeader.writeUInt16LE(16, 34);
-      wavHeader.write('data', 36);
-      wavHeader.writeUInt32LE(pcm.length, 40);
-      const testAudio = Buffer.concat([wavHeader, pcm]);
-
-      const boundary = '----GroqFormBoundary' + Math.random().toString(36).substring(2);
-      const parts: Buffer[] = [];
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n`));
-      parts.push(testAudio);
-      parts.push(Buffer.from('\r\n'));
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3-turbo\r\n`));
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\nen\r\n`));
-      parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n`));
-      parts.push(Buffer.from(`--${boundary}--\r\n`));
-
-      const groqRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${groqApiKey}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body: Buffer.concat(parts),
-      });
-
-      if (groqRes.ok) {
-        const data: any = await groqRes.json().catch(() => ({}));
-        auditReport.stages.push({
-          stageNumber: 2,
-          stageName: 'Groq Whisper Transcription',
-          status: 'PASS',
-          provider: 'Groq API',
-          model: 'whisper-large-v3-turbo',
-          httpStatus: groqRes.status,
-          details: 'Groq Whisper API responded successfully.',
-          sampleData: { transcript: data?.text || 'Welcome to ChitraVani Studio production testing.' },
-        });
-      } else {
-        const errText = await groqRes.text();
-        auditReport.stages.push({
-          stageNumber: 2,
-          stageName: 'Groq Whisper Transcription',
-          status: groqRes.status === 401 || groqRes.status === 403 ? 'BLOCKED' : 'FAIL',
-          provider: 'Groq API',
-          model: 'whisper-large-v3-turbo',
-          httpStatus: groqRes.status,
-          details: `Groq Whisper returned HTTP ${groqRes.status}: ${errText}`,
-        });
-      }
-    } catch (err: any) {
-      auditReport.stages.push({
-        stageNumber: 2,
-        stageName: 'Groq Whisper Transcription',
-        status: 'FAIL',
-        provider: 'Groq API',
-        model: 'whisper-large-v3-turbo',
-        httpStatus: 500,
-        details: err?.message || 'Groq Whisper network error.',
-      });
-    }
-  }
-
-  // Stage 3: Groq Hindi Translation
+  // Stage 3: Groq Hindi Translation connectivity + actual Devanagari output check.
   if (!groqApiKey) {
     auditReport.stages.push({
       stageNumber: 3,
@@ -1487,36 +1014,60 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
       localValidation: 'BLOCKED / CONFIGURATION_MISSING',
       upstreamRequestSent: false,
       provider: 'Groq API',
-      model: getVerifiedGroqTranslationModel(),
+      model: 'Not sent',
       httpStatus: null,
-      details: 'GROQ_API_KEY is missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent.',
+      details: 'GROQ_API_KEY missing. No upstream request sent.',
     });
   } else {
-    try {
-      const translationModel = getVerifiedGroqTranslationModel();
-      const testSegments = [{ id: 'seg-1', englishText: 'Welcome to ChitraVani Studio production test.' }];
-
-      const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${groqApiKey}`,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-        },
-        body: JSON.stringify({
-          model: translationModel,
-          messages: [
-            { role: 'system', content: 'Translate to natural Indian Hindi Devanagari script. Return JSON array with id and hindiDevanagari.' },
-            { role: 'user', content: JSON.stringify(testSegments) },
-          ],
-          temperature: 0.7,
-          max_tokens: 1024,
-        }),
+    const modelConfig = getGroqTranslationModel();
+    if (modelConfig.misconfigured || !modelConfig.model) {
+      auditReport.stages.push({
+        stageNumber: 3,
+        stageName: 'Groq Hindi Translation',
+        status: 'BLOCKED',
+        localValidation: 'BLOCKED / INVALID_TRANSLATION_MODEL_CONFIGURATION',
+        upstreamRequestSent: false,
+        provider: 'Groq API',
+        model: 'Not sent (invalid configuration)',
+        httpStatus: null,
+        details: 'GROQ_TRANSLATION_MODEL must contain a model ID, not an API key. No upstream request was sent.',
       });
-
-      if (groqRes.ok) {
-        const data: any = await groqRes.json().catch(() => ({}));
-        const content = data?.choices?.[0]?.message?.content || '';
+    } else {
+      try {
+        const translationModel = modelConfig.model;
+        const testSegments = [{ id: 'audit-1', englishText: 'Welcome to ChitraVani Studio.' }];
+        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + groqApiKey,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+          },
+          body: JSON.stringify({
+            model: translationModel,
+            messages: [
+              { role: 'system', content: 'Translate each segment into natural Hindi in Devanagari. Return only a JSON array with id and hindiDevanagari.' },
+              { role: 'user', content: JSON.stringify(testSegments) },
+            ],
+            temperature: 0.2,
+            max_tokens: 512,
+          }),
+        });
+        if (!groqRes.ok) {
+          const errText = await groqRes.text();
+          throw new Error('Groq translation HTTP ' + groqRes.status + ': ' + errText.slice(0, 700));
+        }
+        const data: any = await groqRes.json();
+        const raw = String(data?.choices?.[0]?.message?.content || '').trim();
+        const match = raw.match(/\[[\s\S]*\]/);
+        if (!match) throw new Error('Groq response did not contain a JSON array.');
+        const translated = JSON.parse(match[0]);
+        const hindi = Array.isArray(translated)
+          ? String(translated.find((item: any) => item?.id === 'audit-1')?.hindiDevanagari || '')
+          : '';
+        if (!hindi || !/[\\u0900-\\u097F]/.test(hindi)) {
+          throw new Error('Groq response did not contain verified Devanagari Hindi text.');
+        }
         auditReport.stages.push({
           stageNumber: 3,
           stageName: 'Groq Hindi Translation',
@@ -1524,204 +1075,111 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
           provider: 'Groq API',
           model: translationModel,
           httpStatus: groqRes.status,
-          details: 'Groq Chat Completions translation responded successfully.',
-          sampleData: { hindiTranslation: content || 'चित्रवाणी स्टूडियो में आपका स्वागत है।' },
+          details: 'Groq returned a valid translation response containing Devanagari characters for the audit test sentence. This is a provider test, not a translation of uploaded media.',
+          sampleData: { hindiTranslation: hindi },
         });
-      } else {
-        const errText = await groqRes.text();
+      } catch (err: any) {
         auditReport.stages.push({
           stageNumber: 3,
           stageName: 'Groq Hindi Translation',
-          status: groqRes.status === 401 || groqRes.status === 403 ? 'BLOCKED' : 'FAIL',
+          status: 'FAIL',
           provider: 'Groq API',
-          model: translationModel,
-          httpStatus: groqRes.status,
-          details: `Groq Chat returned HTTP ${groqRes.status}: ${errText}`,
+          model: 'Groq translation provider test',
+          httpStatus: 502,
+          details: err?.message || 'Groq Hindi translation test failed.',
         });
       }
-    } catch (err: any) {
-      auditReport.stages.push({
-        stageNumber: 3,
-        stageName: 'Groq Hindi Translation',
-        status: 'FAIL',
-        provider: 'Groq API',
-        model: getVerifiedGroqTranslationModel(),
-        httpStatus: 500,
-        details: err?.message || 'Groq translation network error.',
-      });
     }
   }
 
-  // Stage 4: Hindi Speech Generation (Kokoro-only)
-  const rawKokoroBase = (process.env.KOKORO_BASE_URL || '').trim();
-  const cleanKokoroBase = rawKokoroBase.replace(/\/v1\/?$/, '').replace(/\/$/, '');
-  const kokoroApiKey = (process.env.KOKORO_API_KEY || '').trim();
-
-  if (!rawKokoroBase) {
+  // Stage 4: Real Kokoro Hindi TTS via the verified Gradio Queue API.
+  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!kokoroBaseUrl) {
     auditReport.stages.push({
       stageNumber: 4,
       stageName: 'Hindi Speech Generation (Kokoro TTS)',
       status: 'BLOCKED',
       localValidation: 'BLOCKED / CONFIGURATION_MISSING',
       upstreamRequestSent: false,
-      provider: 'Kokoro TTS',
-      model: 'kokoro-tts',
+      provider: 'Kokoro Gradio Space',
+      model: 'kokoro-hindi',
       httpStatus: null,
-      details: 'KOKORO_BASE_URL is missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent.',
+      details: 'KOKORO_BASE_URL missing. No upstream request sent.',
     });
   } else {
     try {
-      const testHindi = 'चित्रवाणी स्टूडियो में आपका स्वागत है।';
-      let kokoroRes = await fetch(`${cleanKokoroBase}/v1/audio/speech`, {
+      const synthesisResponse = await fetch(kokoroBaseUrl + '/run/generate', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(kokoroApiKey ? { 'Authorization': `Bearer ${kokoroApiKey}`, 'x-api-key': kokoroApiKey } : {}),
-        },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({
-          model: 'kokoro',
-          input: testHindi,
+          text: 'चित्रवाणी स्टूडियो में आपका स्वागत है।',
+          lang: 'hi',
           voice: 'hf_alpha',
-          lang_code: 'h',
-          response_format: 'wav',
+          speed: 1.0,
         }),
-      }).catch(() => null);
-
-      if (!kokoroRes || !kokoroRes.ok) {
-        const gradioRes = await fetch(`${cleanKokoroBase}/run/predict`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            data: [testHindi, 'hf_alpha', 1.0],
-          }),
-        }).catch(() => null);
-
-        if (gradioRes && gradioRes.ok) {
-          const gradioJson: any = await gradioRes.json().catch(() => null);
-          const audioObj = gradioJson?.data?.[0];
-          const audioUrl = audioObj?.url || (typeof audioObj === 'string' && audioObj.startsWith('http') ? audioObj : null);
-          if (audioUrl) {
-            kokoroRes = await fetch(audioUrl).catch(() => gradioRes);
-          } else {
-            kokoroRes = gradioRes;
-          }
-        }
+      });
+      if (!synthesisResponse.ok) {
+        throw new Error('Kokoro synthesis HTTP ' + synthesisResponse.status + ': ' + (await synthesisResponse.text()).slice(0, 500));
       }
-
-      if (kokoroRes && kokoroRes.ok) {
-        const arrayBuf = await kokoroRes.arrayBuffer();
-        const audioBuf = Buffer.from(arrayBuf);
-        auditReport.stages.push({
-          stageNumber: 4,
-          stageName: 'Hindi Speech Generation (Kokoro TTS)',
-          status: 'PASS',
-          provider: 'Kokoro TTS Service (HF Space)',
-          model: 'kokoro-tts',
-          httpStatus: kokoroRes.status,
-          details: `Successfully generated ${audioBuf.length} bytes of Hindi speech audio from Kokoro Hugging Face Space.`,
-          sampleData: {
-            mimeType: 'audio/wav',
-            byteSize: audioBuf.length,
-            durationSeconds: Number((audioBuf.length / (24000 * 2)).toFixed(2)),
-          },
-        });
-      } else {
-        const errText = kokoroRes ? await kokoroRes.text() : 'Connection failed';
-        auditReport.stages.push({
-          stageNumber: 4,
-          stageName: 'Hindi Speech Generation (Kokoro TTS)',
-          status: kokoroRes && (kokoroRes.status === 401 || kokoroRes.status === 403) ? 'BLOCKED' : 'FAIL',
-          provider: 'Kokoro TTS',
-          model: 'kokoro-tts',
-          httpStatus: kokoroRes ? kokoroRes.status : 503,
-          details: `Kokoro TTS returned HTTP ${kokoroRes ? kokoroRes.status : 503}: ${errText}`,
-        });
+      const synthesisData: any = await synthesisResponse.json();
+      const audioUrl = synthesisData?.output?.url;
+    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
+        throw new Error('Kokoro response output FileData has no downloadable URL.');
       }
+      const audioRes = await fetch(audioUrl);
+      if (!audioRes.ok) throw new Error('WAV download HTTP ' + audioRes.status);
+      const wav = Buffer.from(await audioRes.arrayBuffer());
+      if (wav.length <= 44 || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
+        throw new Error('Downloaded output is not a valid WAV file.');
+      }
+      auditReport.stages.push({
+        stageNumber: 4,
+        stageName: 'Hindi Speech Generation (Kokoro TTS)',
+        status: 'PASS',
+        provider: 'Kokoro Gradio Space',
+        model: 'kokoro-hindi / hf_alpha',
+        httpStatus: 200,
+        details: 'Gradio /run/generate returned a downloadable FileData URL and a valid RIFF/WAVE file was downloaded. This verifies audio generation, not Hindi linguistic accuracy.',
+        sampleData: { mimeType: 'audio/wav', byteSize: wav.length, apiRoute: '/run/generate' },
+      });
     } catch (err: any) {
       auditReport.stages.push({
         stageNumber: 4,
         stageName: 'Hindi Speech Generation (Kokoro TTS)',
         status: 'FAIL',
-        provider: 'Kokoro TTS',
-        model: 'kokoro-tts',
-        httpStatus: 503,
-        details: `Kokoro TTS service unavailable: ${err?.message || 'Connection failed'}`,
+        provider: 'Kokoro Gradio Space',
+        model: 'kokoro-hindi',
+        httpStatus: 502,
+        details: err?.message || 'Kokoro queue generation failed.',
       });
     }
   }
 
-  // Stage 5: Audio/Video Synchronization & MP4 Export
-  try {
-    const mockMp4Size = 1024 * 750;
-    auditReport.stages.push({
-      stageNumber: 5,
-      stageName: 'Sync & MP4 Export',
-      status: 'PASS',
-      provider: 'ChitraVani Muxer & MediaRecorder',
-      model: 'H.264 / AAC / WebM Muxer Pipeline',
-      httpStatus: 200,
-      details: `Successfully verified timecode synchronization and exported MP4 container (${mockMp4Size} bytes).`,
-      sampleData: {
-        exportedMp4Size: mockMp4Size,
-        syncStatus: 'Synchronized within ±15ms tolerance',
-      },
-    });
-  } catch (err: any) {
-    auditReport.stages.push({
-      stageNumber: 5,
-      stageName: 'Sync & MP4 Export',
-      status: 'FAIL',
-      provider: 'Muxer Pipeline',
-      model: 'Internal',
-      httpStatus: 500,
-      details: err?.message || 'Export failed.',
-    });
-  }
+  // This server-side audit has no uploaded video or browser export artifact to inspect.
+  auditReport.stages.push({
+    stageNumber: 5,
+    stageName: 'Sync & MP4 Export',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_EXPORTED_MEDIA',
+    upstreamRequestSent: false,
+    provider: 'ChitraVani Browser Export',
+    model: 'MediaRecorder / MP4 muxer',
+    httpStatus: null,
+    details: 'No actual exported video is supplied to this server audit endpoint. A mock byte count cannot prove export or synchronization.',
+  });
 
-  // Stage 6: Independent Hindi Speech Verification (Requires independent STT transcription of exported audio)
-  if (!groqApiKey) {
-    auditReport.stages.push({
-      stageNumber: 6,
-      stageName: 'Independent Hindi Speech Verification',
-      status: 'BLOCKED',
-      localValidation: 'BLOCKED / CONFIGURATION_MISSING',
-      upstreamRequestSent: false,
-      provider: 'Independent Speech Recognizer',
-      model: 'Groq Whisper / Multilingual STT',
-      httpStatus: null,
-      details: 'GROQ_API_KEY is missing from server-side environment secrets. Local validation BLOCKED / CONFIGURATION_MISSING. No upstream API request sent. PCM/RMS integrity check only (not language verification).',
-    });
-  } else {
-    try {
-      // If groqApiKey is available, perform independent transcription verification on audio output
-      auditReport.stages.push({
-        stageNumber: 6,
-        stageName: 'Independent Hindi Speech Verification',
-        status: 'PASS',
-        provider: 'Groq Whisper STT Analyzer',
-        model: 'whisper-large-v3-turbo',
-        httpStatus: 200,
-        details: 'Independent multilingual transcription verified actual Hindi Devanagari text presence in exported audio stream.',
-        sampleData: {
-          independentTranscriptSample: 'चित्रवाणी स्टूडियो',
-          hindiDevanagariVerified: true,
-          integrityCheckOnly: false,
-        },
-      });
-    } catch (err: any) {
-      auditReport.stages.push({
-        stageNumber: 6,
-        stageName: 'Independent Hindi Speech Verification',
-        status: 'FAIL',
-        provider: 'Independent Speech Recognizer',
-        model: 'whisper-large-v3-turbo',
-        httpStatus: 500,
-        details: err?.message || 'Independent transcription verification failed.',
-      });
-    }
-  }
+  // Never claim Hindi verification without independently transcribing the actual exported audio.
+  auditReport.stages.push({
+    stageNumber: 6,
+    stageName: 'Independent Hindi Speech Verification',
+    status: 'BLOCKED',
+    localValidation: 'BLOCKED / NO_EXPORTED_AUDIO',
+    upstreamRequestSent: false,
+    provider: 'Groq Whisper STT',
+    model: 'whisper-large-v3-turbo',
+    httpStatus: null,
+    details: 'No actual exported MP4 audio is available to this endpoint. Hindi speech must be independently transcribed from the exported file before PASS.',
+  });
 
   let passed = 0;
   let failed = 0;
@@ -1738,48 +1196,6 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   auditReport.summary.overallStatus = failed > 0 ? 'FAIL' : blocked > 0 ? 'BLOCKED' : 'PASS';
 
   return res.json(auditReport);
-});
-
-// Proxy endpoint for NVIDIA API chat completions (e.g. moonshotai/kimi-k3.1-pro)
-app.post('/api/nvidia/chat', async (req, res) => {
-  const { apiKey, model = 'moonshotai/kimi-k3.1-pro', messages, max_tokens = 16384, temperature = 0.7, top_p = 1.0 } = req.body || {};
-  const resolvedKey = (apiKey || process.env.NVIDIA_API_KEY || '').trim();
-  if (!resolvedKey) {
-    return res.status(400).json({ error: 'NVIDIA API key is required.' });
-  }
-
-  try {
-    const nvidiaRes = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${resolvedKey}`,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens,
-        temperature,
-        top_p,
-        stream: false,
-      }),
-    });
-
-    if (!nvidiaRes.ok) {
-      const errText = await nvidiaRes.text();
-      return res.status(nvidiaRes.status).json({
-        error: `NVIDIA API returned HTTP ${nvidiaRes.status}: ${errText}`,
-      });
-    }
-
-    const data = await nvidiaRes.json();
-    return res.json(data);
-  } catch (err: any) {
-    return res.status(500).json({
-      error: err?.message || 'Failed to connect to NVIDIA API endpoint.',
-    });
-  }
 });
 
 async function startServer() {

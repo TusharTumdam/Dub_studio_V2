@@ -544,7 +544,7 @@ Rules:
     const polishedAdapted = segments.map((source: any) => {
       const item = adaptedById.get(String(source.id));
       const hindi = polishToNaturalSpokenIndianHindi(String(item?.hindiDevanagari || '')).devanagari;
-      if (!hindi || !/[\u0900-\u097F]/.test(hindi)) {
+        if (!hindi || !/[\u0900-\u097F]/.test(hindi)) {
         throw new Error('Groq returned missing or non-Devanagari Hindi for segment ' + source.id + '.');
       }
       return {
@@ -988,7 +988,7 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
         }
         const data: any = await groqRes.json();
         const raw = String(data?.choices?.[0]?.message?.content || '').trim();
-        const match = raw.match(/\\[[\\s\\S]*\\]/);
+        const match = raw.match(/\[[\s\S]*\]/);
         if (!match) throw new Error('Groq response did not contain a JSON array.');
         const translated = JSON.parse(match[0]);
         const hindi = Array.isArray(translated)

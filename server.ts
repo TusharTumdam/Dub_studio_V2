@@ -948,8 +948,8 @@ app.post('/api/dubbing/tts', async (req, res) => {
       healthy = false;
     }
 
-    // 2. Call Kokoro TTS endpoint
-    const ttsRes = await fetch(`${kokoroBaseUrl}/v1/audio/speech`, {
+    // 2. Call Kokoro TTS endpoint (Try OpenAI-compatible /v1/audio/speech first, then Gradio queue /run/predict API)
+    let ttsRes = await fetch(`${kokoroBaseUrl}/v1/audio/speech`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -965,6 +965,39 @@ app.post('/api/dubbing/tts', async (req, res) => {
     });
 
     if (!ttsRes.ok) {
+      // Try Gradio Queue API fallback (/run/predict) used by Hugging Face Gradio Spaces
+      const gradioRes = await fetch(`${kokoroBaseUrl}/run/predict`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          data: [cleanSpokenHindi, voiceName || 'hf_alpha', 1.0],
+        }),
+      }).catch(() => null);
+
+      if (gradioRes && gradioRes.ok) {
+        const gradioJson: any = await gradioRes.json().catch(() => null);
+        const audioObj = gradioJson?.data?.[0];
+        const audioUrl = audioObj?.url || (typeof audioObj === 'string' && audioObj.startsWith('http') ? audioObj : null);
+        
+        if (audioUrl) {
+          const fileFetch = await fetch(audioUrl).catch(() => null);
+          if (fileFetch && fileFetch.ok) {
+            const arrBuf = await fileFetch.arrayBuffer();
+            const base64Audio = Buffer.from(arrBuf).toString('base64');
+            return res.json({
+              audioBase64: base64Audio,
+              mimeType: 'audio/wav',
+              provider: 'kokoro-gradio-queue',
+              model: 'kokoro-gradio',
+              httpStatus: 200,
+              healthy: true,
+            });
+          }
+        }
+      }
+
       const errText = await ttsRes.text();
       return res.status(ttsRes.status).json({
         error: `Kokoro TTS service error (HTTP ${ttsRes.status}): ${errText}`,

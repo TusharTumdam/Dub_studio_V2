@@ -6,6 +6,15 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
+function getGroqTranslationModel(): { model: string | null; misconfigured: boolean } {
+  const configured = (process.env.GROQ_TRANSLATION_MODEL || '').trim();
+  // A Groq API key starts with gsk_; it must never be used as a model identifier.
+  if (/^gsk_/i.test(configured)) return { model: null, misconfigured: true };
+  const model = configured || 'openai/gpt-oss-20b';
+  if (model.length > 120 || /\s/.test(model)) return { model: null, misconfigured: true };
+  return { model, misconfigured: false };
+}
+
 const app = express();
 const PORT = 3000;
 
@@ -463,7 +472,15 @@ app.post('/api/dubbing/translate', async (req, res) => {
       return res.status(400).json({ error: 'No dialogue segments provided for translation.' });
     }
 
-    const translationModel = process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b';
+    const modelConfig = getGroqTranslationModel();
+    if (modelConfig.misconfigured || !modelConfig.model) {
+      return res.status(503).json({
+        error: 'GROQ_TRANSLATION_MODEL is invalid. Set it to a Groq model ID such as openai/gpt-oss-20b; never put the GROQ_API_KEY in this setting.',
+        status: 'BLOCKED',
+        code: 'INVALID_TRANSLATION_MODEL_CONFIGURATION',
+      });
+    }
+    const translationModel = modelConfig.model;
 
     const systemPrompt = `You are India's top Human Voiceover & Dubbing Director in Mumbai. Translate and adapt each English timecoded video segment into natural, conversational Indian Hindi in Devanagari script ("hindiDevanagari") and Romanized Hinglish ("hinglishRoman").
 Rules:
@@ -932,7 +949,21 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
     });
   } else {
     try {
-      const translationModel = process.env.GROQ_TRANSLATION_MODEL || 'openai/gpt-oss-20b';
+        const modelConfig = getGroqTranslationModel();
+      if (modelConfig.misconfigured || !modelConfig.model) {
+        auditReport.stages.push({
+          stageNumber: 3,
+          stageName: 'Groq Hindi Translation',
+          status: 'BLOCKED',
+          localValidation: 'BLOCKED / INVALID_TRANSLATION_MODEL_CONFIGURATION',
+          upstreamRequestSent: false,
+          provider: 'Groq API',
+          model: 'Not sent (invalid configuration)',
+          httpStatus: null,
+          details: 'GROQ_TRANSLATION_MODEL must contain a model ID, not an API key. No upstream request was sent.',
+        });
+      } else {
+      const translationModel = modelConfig.model;
       const testSegments = [{ id: 'audit-1', englishText: 'Welcome to ChitraVani Studio.' }];
       const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
@@ -986,6 +1017,7 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
         httpStatus: 502,
         details: err?.message || 'Groq Hindi translation test failed.',
       });
+      }
     }
   }
 

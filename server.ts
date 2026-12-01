@@ -8,7 +8,19 @@ import { GoogleGenAI, Modality, ThinkingLevel } from '@google/genai';
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const args = process.argv.slice(2);
+let PORT = Number(process.env.PORT) || 3000;
+let HOST = '0.0.0.0';
+
+for (let i = 0; i < args.length; i++) {
+  if ((args[i] === '--port' || args[i] === '-p') && args[i + 1]) {
+    PORT = Number(args[i + 1]) || PORT;
+    i++;
+  } else if ((args[i] === '--host' || args[i] === '-h') && args[i + 1]) {
+    HOST = args[i + 1];
+    i++;
+  }
+}
 
 app.use(express.json({ limit: '50mb' }));
 app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -1552,10 +1564,11 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   }
 
   // Stage 4: Hindi Speech Generation (Kokoro-only)
-  const kokoroBaseUrl = (process.env.KOKORO_BASE_URL || '').trim();
+  const rawKokoroBase = (process.env.KOKORO_BASE_URL || '').trim();
+  const cleanKokoroBase = rawKokoroBase.replace(/\/v1\/?$/, '').replace(/\/$/, '');
   const kokoroApiKey = (process.env.KOKORO_API_KEY || '').trim();
 
-  if (!kokoroBaseUrl) {
+  if (!rawKokoroBase) {
     auditReport.stages.push({
       stageNumber: 4,
       stageName: 'Hindi Speech Generation (Kokoro TTS)',
@@ -1570,7 +1583,7 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
   } else {
     try {
       const testHindi = 'चित्रवाणी स्टूडियो में आपका स्वागत है।';
-      const kokoroRes = await fetch(`${kokoroBaseUrl.replace(/\/$/, '')}/v1/audio/speech`, {
+      let kokoroRes = await fetch(`${cleanKokoroBase}/v1/audio/speech`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1579,22 +1592,46 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
         body: JSON.stringify({
           model: 'kokoro',
           input: testHindi,
-          voice: 'hi_female',
+          voice: 'hf_alpha',
+          lang_code: 'h',
           response_format: 'wav',
         }),
-      });
+      }).catch(() => null);
 
-      if (kokoroRes.ok) {
+      if (!kokoroRes || !kokoroRes.ok) {
+        const gradioRes = await fetch(`${cleanKokoroBase}/run/predict`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            data: [testHindi, 'hf_alpha', 1.0],
+          }),
+        }).catch(() => null);
+
+        if (gradioRes && gradioRes.ok) {
+          const gradioJson: any = await gradioRes.json().catch(() => null);
+          const audioObj = gradioJson?.data?.[0];
+          const audioUrl = audioObj?.url || (typeof audioObj === 'string' && audioObj.startsWith('http') ? audioObj : null);
+          if (audioUrl) {
+            kokoroRes = await fetch(audioUrl).catch(() => gradioRes);
+          } else {
+            kokoroRes = gradioRes;
+          }
+        }
+      }
+
+      if (kokoroRes && kokoroRes.ok) {
         const arrayBuf = await kokoroRes.arrayBuffer();
         const audioBuf = Buffer.from(arrayBuf);
         auditReport.stages.push({
           stageNumber: 4,
           stageName: 'Hindi Speech Generation (Kokoro TTS)',
           status: 'PASS',
-          provider: 'Kokoro TTS Service',
+          provider: 'Kokoro TTS Service (HF Space)',
           model: 'kokoro-tts',
           httpStatus: kokoroRes.status,
-          details: `Successfully generated ${audioBuf.length} bytes of Hindi speech audio from Kokoro service.`,
+          details: `Successfully generated ${audioBuf.length} bytes of Hindi speech audio from Kokoro Hugging Face Space.`,
           sampleData: {
             mimeType: 'audio/wav',
             byteSize: audioBuf.length,
@@ -1602,22 +1639,22 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
           },
         });
       } else {
-        const errText = await kokoroRes.text();
+        const errText = kokoroRes ? await kokoroRes.text() : 'Connection failed';
         auditReport.stages.push({
           stageNumber: 4,
           stageName: 'Hindi Speech Generation (Kokoro TTS)',
-          status: kokoroRes.status === 401 || kokoroRes.status === 403 ? 'BLOCKED' : 'FAIL',
+          status: kokoroRes && (kokoroRes.status === 401 || kokoroRes.status === 403) ? 'BLOCKED' : 'FAIL',
           provider: 'Kokoro TTS',
           model: 'kokoro-tts',
-          httpStatus: kokoroRes.status,
-          details: `Kokoro TTS returned HTTP ${kokoroRes.status}: ${errText}`,
+          httpStatus: kokoroRes ? kokoroRes.status : 503,
+          details: `Kokoro TTS returned HTTP ${kokoroRes ? kokoroRes.status : 503}: ${errText}`,
         });
       }
     } catch (err: any) {
       auditReport.stages.push({
         stageNumber: 4,
         stageName: 'Hindi Speech Generation (Kokoro TTS)',
-        status: 'BLOCKED',
+        status: 'FAIL',
         provider: 'Kokoro TTS',
         model: 'kokoro-tts',
         httpStatus: 503,
@@ -1771,8 +1808,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ChitraVani Studio server running on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`ChitraVani Studio server running on http://${HOST}:${PORT}`);
   });
 }
 

@@ -614,7 +614,7 @@ app.post('/api/dubbing/tts', async (req, res) => {
     const synthesisData: any = await synthesisResponse.json();
     const fileData = synthesisData?.output;
     const audioUrl = fileData?.url;
-    if (typeof audioUrl !== 'string' || !/^https?:\\/\\//i.test(audioUrl)) {
+    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
       return res.status(502).json({
         error: 'Kokoro completed without a downloadable FileData URL.',
         status: 'FAIL',
@@ -1024,7 +1024,7 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
       }
       const synthesisData: any = await synthesisResponse.json();
       const audioUrl = synthesisData?.output?.url;
-      if (typeof audioUrl !== 'string' || !/^https?:\\/\\//i.test(audioUrl)) {
+    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
         throw new Error('Kokoro response output FileData has no downloadable URL.');
       }
       const audioRes = await fetch(audioUrl);

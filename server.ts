@@ -16,7 +16,19 @@ function getGroqTranslationModel(): { model: string | null; misconfigured: boole
 }
 
 const app = express();
-const PORT = 3000;
+const args = process.argv.slice(2);
+let PORT = Number(process.env.PORT) || 3000;
+let HOST = '0.0.0.0';
+
+for (let i = 0; i < args.length; i++) {
+  if ((args[i] === '--port' || args[i] === '-p') && args[i + 1]) {
+    PORT = Number(args[i + 1]) || PORT;
+    i++;
+  } else if ((args[i] === '--host' || args[i] === '-h') && args[i + 1]) {
+    HOST = args[i + 1];
+    i++;
+  }
+}
 
 app.use(express.json({ limit: '50mb' }));
 app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -27,6 +39,93 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
   }
   next();
 });
+
+// In-memory cache for synthesized Hindi audio clips for instant replay & zero redundant API calls
+const ttsMemoryCache = new Map<
+  string,
+  { audioBase64: string; mimeType: string; provider: string }
+>();
+
+// Track text and TTS models that hit daily quota limits (PerDay) so we skip them immediately without waiting
+const textModelCooldownUntil = new Map<string, number>();
+const ttsModelCooldownUntil = new Map<string, number>();
+
+let ttsRequestCounter = 0;
+
+function isTextModelAvailable(modelName: string): boolean {
+  const until = textModelCooldownUntil.get(modelName);
+  if (!until) return true;
+  if (Date.now() >= until) {
+    textModelCooldownUntil.delete(modelName);
+    return true;
+  }
+  return false;
+}
+
+function markTextModelRateLimited(modelName: string, errMessage = '') {
+  const isDailyLimit =
+    errMessage.includes('PerDay') || errMessage.includes('requests per day');
+  const cooldownMs = isDailyLimit ? 30 * 60 * 1000 : 15 * 1000;
+  textModelCooldownUntil.set(modelName, Date.now() + cooldownMs);
+}
+
+function isTtsModelAvailable(modelName: string): boolean {
+  const until = ttsModelCooldownUntil.get(modelName);
+  if (!until) return true;
+  if (Date.now() >= until) {
+    ttsModelCooldownUntil.delete(modelName);
+    return true;
+  }
+  return false;
+}
+
+function markTtsModelRateLimited(modelName: string, errMessage = '') {
+  const isDailyLimit =
+    errMessage.includes('PerDay') ||
+    errMessage.includes('requests per day') ||
+    errMessage.includes('GenerateRequestsPerDay');
+  const cooldownMs = isDailyLimit ? 60 * 60 * 1000 : 20 * 1000;
+  ttsModelCooldownUntil.set(modelName, Date.now() + cooldownMs);
+}
+
+const geminiKeyExists = Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
+console.log(`[Gemini Auth Diagnostic] GEMINI_API_KEY / GOOGLE_API_KEY exists: ${geminiKeyExists}`);
+
+function getGenAIClient(clientApiKey?: string) {
+  const apiKey = (clientApiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  delete process.env.GOOGLE_CLOUD_PROJECT;
+  delete process.env.GOOGLE_OAUTH_ACCESS_TOKEN;
+
+  if (!apiKey) {
+    throw new Error('Configuration Error: GEMINI_API_KEY is missing from server-side process.env. ADC, OAuth, service-account, and Firebase fallbacks are strictly disabled.');
+  }
+
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function getVerifiedTranscriptionModels(): string[] {
+  return ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-2.5-pro', 'gemini-1.5-pro'];
+}
+
+function getVerifiedTranslationModels(): string[] {
+  return ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-2.5-pro', 'gemini-1.5-pro'];
+}
+
+function getVerifiedGroqTranslationModel(): string {
+  const m = (process.env.GROQ_TRANSLATION_MODEL || '').trim();
+  if (!m || m.startsWith('gsk_')) {
+    return 'openai/gpt-oss-20b';
+  }
+  return m;
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -1114,8 +1213,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ChitraVani Studio server running on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`ChitraVani Studio server running on http://${HOST}:${PORT}`);
   });
 }
 

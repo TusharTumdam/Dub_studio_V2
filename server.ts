@@ -544,7 +544,7 @@ Rules:
     const polishedAdapted = segments.map((source: any) => {
       const item = adaptedById.get(String(source.id));
       const hindi = polishToNaturalSpokenIndianHindi(String(item?.hindiDevanagari || '')).devanagari;
-        if (!hindi || !/[\u0900-\u097F]/.test(hindi)) {
+        if (!hindi || !Array.from(hindi).some((ch) => { const cp = ch.codePointAt(0) || 0; return cp >= 0x0900 && cp <= 0x097F; })) {
         throw new Error('Groq returned missing or non-Devanagari Hindi for segment ' + source.id + '.');
       }
       return {

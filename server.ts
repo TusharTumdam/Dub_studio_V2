@@ -592,61 +592,33 @@ app.post('/api/dubbing/tts', async (req, res) => {
   const normalizedSpeed = Math.min(2, Math.max(0.5, Number(speed) || 1.0));
 
   try {
-    const queued = await withTimeout(fetch(baseUrl + '/gradio_api/call/generate', {
+    const synthesisResponse = await withTimeout(fetch(baseUrl + '/run/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ data: [text.trim(), 'hi', voice, normalizedSpeed] }),
-    }), 30000, 'Kokoro Gradio queue submission');
+      body: JSON.stringify({
+        text: text.trim(),
+        lang: 'hi',
+        voice,
+        speed: normalizedSpeed,
+      }),
+    }), 150000, 'Kokoro Gradio synthesis');
 
-    if (!queued.ok) {
-      const detail = await queued.text();
+    if (!synthesisResponse.ok) {
+      const detail = await synthesisResponse.text();
       return res.status(502).json({
-        error: 'Kokoro queue submission failed (HTTP ' + queued.status + '): ' + detail.slice(0, 1000),
+        error: 'Kokoro synthesis failed (HTTP ' + synthesisResponse.status + '): ' + detail.slice(0, 1000),
         status: 'FAIL',
       });
     }
 
-    const queuedData: any = await queued.json();
-    const eventId = queuedData?.event_id;
-    if (typeof eventId !== 'string' || !eventId) {
-      return res.status(502).json({ error: 'Kokoro queue response did not contain event_id.', status: 'FAIL' });
-    }
-
-    const completed = await withTimeout(fetch(
-      baseUrl + '/gradio_api/call/generate/' + encodeURIComponent(eventId),
-      { method: 'GET', headers: { Accept: 'text/event-stream' } }
-    ), 150000, 'Kokoro Gradio queue result');
-
-    if (!completed.ok) {
-      const detail = await completed.text();
-      return res.status(502).json({
-        error: 'Kokoro queue result failed (HTTP ' + completed.status + '): ' + detail.slice(0, 1000),
-        status: 'FAIL',
-      });
-    }
-
-    const eventStream = await completed.text();
-    let resultPayload: any = null;
-    let currentEvent = '';
-    for (const line of eventStream.split(/\r?\n/)) {
-      if (line.startsWith('event:')) {
-        currentEvent = line.slice(6).trim();
-      } else if (line.startsWith('data:') && currentEvent === 'complete') {
-        try { resultPayload = JSON.parse(line.slice(5).trim()); } catch {
-          return res.status(502).json({ error: 'Kokoro returned invalid completion JSON.', status: 'FAIL' });
-        }
-        break;
-      } else if (currentEvent === 'error') {
-        return res.status(502).json({ error: 'Kokoro Gradio queue reported a synthesis error.', status: 'FAIL' });
-      }
-    }
-
-    const fileData = Array.isArray(resultPayload) ? resultPayload[0] : null;
+    const synthesisData: any = await synthesisResponse.json();
+    const fileData = synthesisData?.output;
     const audioUrl = fileData?.url;
-    if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
+    if (typeof audioUrl !== 'string' || !/^https?:\\/\\//i.test(audioUrl)) {
       return res.status(502).json({
         error: 'Kokoro completed without a downloadable FileData URL.',
         status: 'FAIL',
+        filePath: typeof fileData?.path === 'string' ? fileData.path : null,
       });
     }
 
@@ -1037,32 +1009,23 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
     });
   } else {
     try {
-      const queued = await fetch(kokoroBaseUrl + '/gradio_api/call/generate', {
+      const synthesisResponse = await fetch(kokoroBaseUrl + '/run/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ data: ['चित्रवाणी स्टूडियो में आपका स्वागत है।', 'hi', 'hf_alpha', 1.0] }),
+        body: JSON.stringify({
+          text: 'चित्रवाणी स्टूडियो में आपका स्वागत है।',
+          lang: 'hi',
+          voice: 'hf_alpha',
+          speed: 1.0,
+        }),
       });
-      if (!queued.ok) throw new Error('Queue submission HTTP ' + queued.status + ': ' + (await queued.text()).slice(0, 500));
-      const eventId = (await queued.json() as any)?.event_id;
-      if (typeof eventId !== 'string' || !eventId) throw new Error('Queue response did not include event_id.');
-
-      const completed = await fetch(kokoroBaseUrl + '/gradio_api/call/generate/' + encodeURIComponent(eventId), {
-        headers: { Accept: 'text/event-stream' },
-      });
-      if (!completed.ok) throw new Error('Queue result HTTP ' + completed.status + ': ' + (await completed.text()).slice(0, 500));
-      const stream = await completed.text();
-      let eventName = '';
-      let payload: any = null;
-      for (const line of stream.split(/\r?\n/)) {
-        if (line.startsWith('event:')) eventName = line.slice(6).trim();
-        else if (line.startsWith('data:') && eventName === 'complete') {
-          payload = JSON.parse(line.slice(5).trim());
-          break;
-        } else if (eventName === 'error') throw new Error('Kokoro queue emitted error event.');
+      if (!synthesisResponse.ok) {
+        throw new Error('Kokoro synthesis HTTP ' + synthesisResponse.status + ': ' + (await synthesisResponse.text()).slice(0, 500));
       }
-      const audioUrl = Array.isArray(payload) ? payload[0]?.url : null;
-      if (typeof audioUrl !== 'string' || !/^https?:\/\//i.test(audioUrl)) {
-        throw new Error('Completed FileData has no downloadable URL.');
+      const synthesisData: any = await synthesisResponse.json();
+      const audioUrl = synthesisData?.output?.url;
+      if (typeof audioUrl !== 'string' || !/^https?:\\/\\//i.test(audioUrl)) {
+        throw new Error('Kokoro response output FileData has no downloadable URL.');
       }
       const audioRes = await fetch(audioUrl);
       if (!audioRes.ok) throw new Error('WAV download HTTP ' + audioRes.status);
@@ -1077,8 +1040,8 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
         provider: 'Kokoro Gradio Space',
         model: 'kokoro-hindi / hf_alpha',
         httpStatus: 200,
-        details: 'Queue completed and a valid RIFF/WAVE file was downloaded. This verifies audio generation, not Hindi linguistic accuracy.',
-        sampleData: { mimeType: 'audio/wav', byteSize: wav.length, queueEventId: eventId },
+        details: 'Gradio /run/generate returned a downloadable FileData URL and a valid RIFF/WAVE file was downloaded. This verifies audio generation, not Hindi linguistic accuracy.',
+        sampleData: { mimeType: 'audio/wav', byteSize: wav.length, apiRoute: '/run/generate' },
       });
     } catch (err: any) {
       auditReport.stages.push({

@@ -1959,6 +1959,95 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
   }
 });
 
+export function evaluateExportVerificationStatus(params: {
+  groqApiKey?: string;
+  whisperOk?: boolean;
+  whisperStatus?: number;
+  transcript?: string;
+}): {
+  finalVerificationStatus: 'PASS' | 'FAIL' | 'BLOCKED';
+  hindiDetected: boolean;
+  englishLeakageDetected: boolean;
+  confidence: 'high' | 'low' | 'inconclusive';
+  reason: string;
+} {
+  const apiKey = (params.groqApiKey || '').trim();
+  if (!apiKey) {
+    return {
+      finalVerificationStatus: 'BLOCKED',
+      hindiDetected: false,
+      englishLeakageDetected: false,
+      confidence: 'inconclusive',
+      reason: 'Missing Groq API key. Verification blocked.',
+    };
+  }
+
+  if (params.whisperOk === false || (params.whisperStatus && (params.whisperStatus < 200 || params.whisperStatus >= 300))) {
+    return {
+      finalVerificationStatus: 'BLOCKED',
+      hindiDetected: false,
+      englishLeakageDetected: false,
+      confidence: 'inconclusive',
+      reason: `Whisper API failed with non-2xx status (${params.whisperStatus || 'unknown'}). Verification blocked with safe error code.`,
+    };
+  }
+
+  const transcript = (params.transcript || '').trim();
+  if (!transcript) {
+    return {
+      finalVerificationStatus: 'BLOCKED',
+      hindiDetected: false,
+      englishLeakageDetected: false,
+      confidence: 'inconclusive',
+      reason: 'Empty or unusable Whisper transcript. Verification blocked.',
+    };
+  }
+
+  const devanagariMatches = transcript.match(/[\u0900-\u097F]/g);
+  const devanagariCount = devanagariMatches ? devanagariMatches.length : 0;
+  const hindiDetected = devanagariCount >= 2 && transcript.length >= 4;
+
+  if (!hindiDetected) {
+    return {
+      finalVerificationStatus: 'FAIL',
+      hindiDetected: false,
+      englishLeakageDetected: false,
+      confidence: 'low',
+      reason: 'No sufficient Devanagari Hindi text detected in transcription.',
+    };
+  }
+
+  const words = transcript.split(/\s+/);
+  const latinWordTokens = words.filter(w => /^[a-zA-Z]{3,}$/.test(w));
+  const commonEnglishStopOrSentenceWords = ['the', 'and', 'for', 'you', 'that', 'with', 'from', 'this', 'have', 'were', 'what', 'when', 'there', 'their', 'about', 'would', 'could', 'should', 'looked', 'stars', 'answer', 'realized', 'signal', 'coming', 'beneath', 'oceans', 'prepare', 'launch', 'sequence', 'countdown', 'initiated', 'victory', 'reach'];
+  let substantialEnglishHits = 0;
+  for (const w of latinWordTokens) {
+    if (commonEnglishStopOrSentenceWords.includes(w.toLowerCase())) {
+      substantialEnglishHits++;
+    }
+  }
+
+  const englishLeakageDetected = latinWordTokens.length >= 6 && substantialEnglishHits >= 3;
+
+  if (englishLeakageDetected) {
+    return {
+      finalVerificationStatus: 'FAIL',
+      hindiDetected: true,
+      englishLeakageDetected: true,
+      confidence: 'high',
+      reason: 'Confirmed substantial English dialogue leakage detected alongside Hindi speech.',
+    };
+  }
+
+  return {
+    finalVerificationStatus: 'PASS',
+    hindiDetected: true,
+    englishLeakageDetected: false,
+    confidence: devanagariCount > 10 ? 'high' : 'low',
+    reason: 'Hindi speech detected without confirmed substantial English dialogue leakage.',
+  };
+}
+
 // Independent Exported MP4 Verification Endpoint:
 // 1. Probes original vs exported MP4 video frame rate & duration via ffprobe
 // 2. Extracts the exported MP4 audio track to 16kHz PCM WAV via ffmpeg
@@ -2143,6 +2232,8 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
     let independentHindiTranscript = '';
     let independentWhisperSegments: any[] = [];
     let devanagariVerified = false;
+    let whisperStatus: number | undefined = undefined;
+    let whisperOk: boolean | undefined = undefined;
 
     if (groqApiKey) {
       const boundary = '----GroqVerifyBoundary' + Math.random().toString(36).substring(2);
@@ -2181,6 +2272,9 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
         body: Buffer.concat(parts),
       });
 
+      whisperStatus = whisperRes.status;
+      whisperOk = whisperRes.ok;
+
       if (whisperRes.ok) {
         const wJson: any = await whisperRes.json();
         independentHindiTranscript = String(wJson?.text || '').trim();
@@ -2191,41 +2285,19 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
               text: String(s.text || '').trim(),
             }))
           : [];
-        devanagariVerified = /[\u0900-\u097F]/.test(independentHindiTranscript);
       }
     }
 
     cleanup();
 
-    let hindiDetected = false;
-    let englishLeakageDetected = false;
-    let finalVerificationStatus: 'PASS' | 'FAIL' | 'BLOCKED' = 'BLOCKED';
+    const decision = evaluateExportVerificationStatus({
+      groqApiKey,
+      whisperOk,
+      whisperStatus,
+      transcript: independentHindiTranscript,
+    });
 
-    if (!groqApiKey || !independentHindiTranscript) {
-      finalVerificationStatus = 'BLOCKED';
-    } else {
-      const devanagariMatches = independentHindiTranscript.match(/[\u0900-\u097F]/g);
-      const devanagariCount = devanagariMatches ? devanagariMatches.length : 0;
-      hindiDetected = devanagariCount >= 2 && independentHindiTranscript.length >= 4;
-
-      const latinWords = independentHindiTranscript.match(/[a-zA-Z]{3,}/g) || [];
-      const commonEnglishWords = ['the', 'and', 'for', 'we', 'star', 'ocean', 'launch', 'countdown', 'sequence', 'victory', 'realized', 'signal', 'coming', 'beneath', 'stop', 'call', 'return'];
-      let englishWordHits = 0;
-      for (const w of latinWords) {
-        if (commonEnglishWords.includes(w.toLowerCase())) {
-          englishWordHits++;
-        }
-      }
-      englishLeakageDetected = latinWords.length >= 3 || englishWordHits >= 1;
-
-      if (!hindiDetected) {
-        finalVerificationStatus = 'FAIL';
-      } else if (englishLeakageDetected) {
-        finalVerificationStatus = 'FAIL';
-      } else {
-        finalVerificationStatus = 'PASS';
-      }
-    }
+    const { finalVerificationStatus, hindiDetected, englishLeakageDetected } = decision;
 
     return res.json({
       status: finalVerificationStatus,

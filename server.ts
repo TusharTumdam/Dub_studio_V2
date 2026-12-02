@@ -1226,25 +1226,54 @@ Rules:
     }
 
     if (!Array.isArray(adapted)) {
-      adapted = [adapted];
+      return res.status(422).json({
+        error: 'Translation response must be a valid JSON array of segment translations.',
+        status: 'FAILED',
+        code: 'TRANSLATION_NOT_ARRAY',
+      });
     }
 
     const adaptedById = new Map<string, any>();
-    adapted.forEach((item: any, idx: number) => {
-      if (item?.id) adaptedById.set(String(item.id), item);
-      if (!adaptedById.has(`seg-${idx + 1}`)) adaptedById.set(`seg-${idx + 1}`, item);
-    });
+    for (const item of adapted) {
+      if (!item || !item.id) {
+        return res.status(422).json({
+          error: 'Translation contains an item missing an id field. Synthetic IDs are strictly prohibited.',
+          status: 'FAILED',
+          code: 'MISSING_TRANSLATION_ID',
+        });
+      }
+      const stringId = String(item.id).trim();
+      if (adaptedById.has(stringId)) {
+        return res.status(422).json({
+          error: `Translation contains duplicate ID '${stringId}'. Duplicate IDs are strictly rejected.`,
+          status: 'FAILED',
+          code: 'DUPLICATE_TRANSLATION_ID',
+        });
+      }
+      adaptedById.set(stringId, item);
+    }
 
     const polishedAdapted: any[] = [];
     for (const source of segments) {
-      const item = adaptedById.get(String(source.id));
-      if (!item || !item.hindiDevanagari || typeof item.hindiDevanagari !== 'string' || !item.hindiDevanagari.trim()) {
+      const sourceIdStr = String(source.id);
+      const item = adaptedById.get(sourceIdStr);
+
+      if (!item) {
         return res.status(422).json({
-          error: `Translation Error: Segment ID '${source.id}' has missing, unmatched, or invalid Hindi Devanagari translation. Positional and English source text fallbacks are strictly prohibited.`,
+          error: `Translation Error: Segment ID '${sourceIdStr}' has no matching translation in the response. Positional fallback and guessing are strictly prohibited.`,
           status: 'FAILED',
           code: 'STRICT_ID_MATCH_FAILED',
         });
       }
+
+      if (!item.hindiDevanagari || typeof item.hindiDevanagari !== 'string' || !item.hindiDevanagari.trim()) {
+        return res.status(422).json({
+          error: `Translation Error: Segment ID '${sourceIdStr}' has empty or invalid Hindi Devanagari translation.`,
+          status: 'FAILED',
+          code: 'EMPTY_TRANSLATION',
+        });
+      }
+
       const rawHindi = String(item.hindiDevanagari);
       const hindi = polishToNaturalSpokenIndianHindi(rawHindi).devanagari || rawHindi;
 

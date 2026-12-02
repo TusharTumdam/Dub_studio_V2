@@ -1233,6 +1233,15 @@ Rules:
       });
     }
 
+    const sourceIds = new Set(segments.map((s: any) => String(s.id).trim()));
+    if (adapted.length !== sourceIds.size) {
+      return res.status(422).json({
+        error: `Translation count mismatch: expected ${sourceIds.size} segments, received ${adapted.length}. Exact one-to-one ID coverage required.`,
+        status: 'FAILED',
+        code: 'TRANSLATION_COUNT_MISMATCH',
+      });
+    }
+
     const adaptedById = new Map<string, any>();
     for (const item of adapted) {
       if (!item || !item.id) {
@@ -1243,6 +1252,13 @@ Rules:
         });
       }
       const stringId = String(item.id).trim();
+      if (!sourceIds.has(stringId)) {
+        return res.status(422).json({
+          error: `Translation contains unknown extra ID '${stringId}' not present in source segments.`,
+          status: 'FAILED',
+          code: 'UNKNOWN_EXTRA_TRANSLATION_ID',
+        });
+      }
       if (adaptedById.has(stringId)) {
         return res.status(422).json({
           error: `Translation contains duplicate ID '${stringId}'. Duplicate IDs are strictly rejected.`,
@@ -1253,14 +1269,15 @@ Rules:
       adaptedById.set(stringId, item);
     }
 
+    const devanagariRegex = /[\u0900-\u097F]/;
     const polishedAdapted: any[] = [];
     for (const source of segments) {
-      const sourceIdStr = String(source.id);
+      const sourceIdStr = String(source.id).trim();
       const item = adaptedById.get(sourceIdStr);
 
       if (!item) {
         return res.status(422).json({
-          error: `Translation Error: Segment ID '${sourceIdStr}' has no matching translation in the response. Positional fallback and guessing are strictly prohibited.`,
+          error: `Translation Error: Segment ID '${sourceIdStr}' has no matching translation in the response.`,
           status: 'FAILED',
           code: 'STRICT_ID_MATCH_FAILED',
         });
@@ -1271,6 +1288,14 @@ Rules:
           error: `Translation Error: Segment ID '${sourceIdStr}' has empty or invalid Hindi Devanagari translation.`,
           status: 'FAILED',
           code: 'EMPTY_TRANSLATION',
+        });
+      }
+
+      if (!devanagariRegex.test(item.hindiDevanagari)) {
+        return res.status(422).json({
+          error: `Translation Error: Segment ID '${sourceIdStr}' translation lacks Devanagari characters (English-only or Romanized-only translations are strictly prohibited).`,
+          status: 'FAILED',
+          code: 'INVALID_DEVANAGARI_HINDI',
         });
       }
 

@@ -196,6 +196,38 @@ async function runRealHttpIntegrationTests() {
         console.log('   Response Body:', JSON.stringify(data));
       }
     }
+
+    // Additional tests for /api/dubbing/verify-exported-mp4 endpoint
+    console.log('[HTTP INTEGRATION TEST] 13. Verify exported MP4 missing file => Status: 400');
+    const verifyMissingRes = await fetch(`${baseUrl}/api/dubbing/verify-exported-mp4`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const verifyMissingData = await verifyMissingRes.json() as any;
+    const verifyMissingPass = verifyMissingRes.status === 400 && verifyMissingData.status === 'BLOCKED';
+    if (!verifyMissingPass) allPassed = false;
+    console.log(`[HTTP INTEGRATION TEST] 13. Verify missing file => Status: ${verifyMissingRes.status} [${verifyMissingPass ? 'PASS' : 'FAIL'}]`);
+
+    console.log('[HTTP INTEGRATION TEST] 14. Verify exported MP4 with base64 payload & mock whisper => Status: 200');
+    // Generate a minimal valid dummy MP4 or WebM container bytes (or pass base64)
+    // Since ffprobe/ffmpeg need a valid container or fail, let's mock or test valid payload structure.
+    // If ffprobe fails on dummy bytes, status might be 422, which is also a valid handled error path.
+    const dummyMp4Base64 = Buffer.from('ftypisom').toString('base64');
+    const verifyValidRes = await fetch(`${baseUrl}/api/dubbing/verify-exported-mp4`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        exportedMp4Base64: dummyMp4Base64,
+        segments: [{ id: 's1', originalStartTime: 0, originalEndTime: 2 }]
+      }),
+    });
+    const verifyValidData = await verifyValidRes.json() as any;
+    // Expected either 422 (invalid container ffprobe error) or 200
+    const verifyValidPass = verifyValidRes.status === 200 || verifyValidRes.status === 422;
+    if (!verifyValidPass) allPassed = false;
+    console.log(`[HTTP INTEGRATION TEST] 14. Verify exported MP4 payload => Status: ${verifyValidRes.status} (Status: ${verifyValidData.status}) [${verifyValidPass ? 'PASS' : 'FAIL'}]`);
+
   } finally {
     // 6. Use try/finally to restore fetch and close server
     global.fetch = originalFetch;

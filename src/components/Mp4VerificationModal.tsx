@@ -14,40 +14,42 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
   segments,
 }) => {
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [exportedFile, setExportedFile] = useState<File | null>(null);
+  const [originalFile, setOriginalFile] = useState<File | null>(null);
   const [verificationResult, setVerificationResult] = useState<any | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  
+  const exportedInputRef = useRef<HTMLInputElement | null>(null);
+  const originalInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!isOpen) return null;
 
-  const handleFileSelected = async (file: File) => {
-    setSelectedFile(file);
+  const handleRunVerification = async () => {
+    if (!exportedFile) {
+      setErrorMessage('Please select an exported MP4 or WebM video file to verify.');
+      return;
+    }
+
     setIsVerifying(true);
     setErrorMessage(null);
     setVerificationResult(null);
 
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const base64 = btoa(
-        new Uint8Array(arrayBuffer).reduce(
-          (data, byte) => data + String.fromCharCode(byte),
-          ''
-        )
-      );
+      const formData = new FormData();
+      formData.append('exportedMp4', exportedFile);
+      if (originalFile) {
+        formData.append('originalMp4', originalFile);
+      }
+      formData.append('segments', JSON.stringify(segments.map((s) => ({
+        id: s.id,
+        speaker: s.speaker,
+        originalStartTime: s.startTime,
+        originalEndTime: s.endTime,
+      }))));
 
       const response = await fetch('/api/dubbing/verify-exported-mp4', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          exportedMp4Base64: base64,
-          segments: segments.map((s) => ({
-            id: s.id,
-            speaker: s.speaker,
-            originalStartTime: s.startTime,
-            originalEndTime: s.endTime,
-          })),
-        }),
+        body: formData,
       });
 
       const data = await response.json();
@@ -70,7 +72,7 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `chitravani_mp4_verification_report.json`;
+    a.download = `chitravani_verification_evidence_report.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -79,12 +81,19 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
     if (!verificationResult) return;
     const r = verificationResult;
     const textLines = [
-      '========================================',
-      'CHITRAVANI STUDIO — MP4 VERIFICATION REPORT',
-      '========================================',
-      `Verification Status: ${r.status || r.finalVerificationStatus}`,
-      `Hindi Devanagari Detected: ${r.hindiDetected ? 'YES' : 'NO'}`,
-      `English Leakage Detected: ${r.englishLeakageDetected ? 'YES' : 'NO'}`,
+      '==================================================',
+      'CHITRAVANI STUDIO — PRODUCTION VERIFICATION REPORT',
+      '==================================================',
+      `Verification Timestamp: ${r.verificationTimestamp || new Date().toISOString()}`,
+      `Exported Filename: ${r.evidence?.exportedFilename || 'exported.mp4'}`,
+      `Exported File Size: ${r.evidence?.exportedFileSize || 0} bytes`,
+      `SHA-256 Hash: ${r.evidence?.sha256Hash || 'N/A'}`,
+      `Overall Verdict Status: ${r.status || r.finalVerificationStatus}`,
+      '',
+      '--- ORIGINAL VS EXPORTED COMPARISON ---',
+      `Comparison Tested: ${r.originalVsExportComparison?.tested ? 'YES' : 'NO (NOT TESTED)'}`,
+      `Comparison Status: ${r.originalVsExportComparison?.status || 'NOT_TESTED'}`,
+      `Details: ${r.originalVsExportComparison?.details || 'N/A'}`,
       '',
       '--- CONTAINER METRICS ---',
       `Original Frame Rate: ${r.containerVerification?.originalFrameRate || 'N/A'}`,
@@ -92,20 +101,25 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
       `Original Duration: ${r.containerVerification?.originalDurationSec || 0}s`,
       `Exported Duration: ${r.containerVerification?.exportedDurationSec || 0}s`,
       `Duration Preserved: ${r.containerVerification?.durationPreserved ? 'YES' : 'NO'}`,
-      `Exported Byte Size: ${r.containerVerification?.exportedByteSize || 0} bytes`,
       '',
-      '--- WHISPER TRANSCRIPTION (hi) ---',
+      '--- HINDI AUDIO VERIFICATION (WHISPER) ---',
+      `Hindi Devanagari Detected: ${r.hindiDetected ? 'YES' : 'NO'}`,
+      `English Dialogue Suspected: ${r.englishLeakageDetected ? 'YES' : 'NO'}`,
+      `Mixed Hindi-English: ${r.mixedHindiEnglish ? 'YES' : 'NO'}`,
+      `Whisper Model: ${r.independentHindiVerification?.model || 'whisper-large-v3-turbo'}`,
+      '',
+      '--- COMPLETE WHISPER TRANSCRIPT ---',
       r.independentHindiVerification?.independentHindiTranscript || '(No transcript)',
       '',
-      '--- SEGMENT MEASUREMENTS ---',
-      JSON.stringify(r.segmentMeasurements || [], null, 2),
-      '========================================',
+      '--- VERDICT REASON ---',
+      r.reason || 'N/A',
+      '==================================================',
     ];
     const blob = new Blob([textLines.join('\n')], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `chitravani_mp4_verification_report.txt`;
+    a.download = `chitravani_verification_evidence_report.txt`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -114,13 +128,13 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
           <div className="flex items-center gap-2.5">
             <ShieldCheck className="w-5 h-5 text-amber-500" />
             <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-              In-App Real MP4 Verification (Groq Whisper)
+              Production Verification Hardening (Groq Whisper + FFprobe)
             </h2>
           </div>
           <button
@@ -135,48 +149,81 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Upload your final exported ChitraVani MP4 file. The studio will automatically extract its audio via server-side FFmpeg, transcribe it with Groq Whisper (whisper-large-v3-turbo), and verify Hindi Devanagari coverage, duration, and English dialogue leakage without relying on mock data.
+            Upload your exported ChitraVani MP4 and (optionally) your original source MP4. The system extracts audio from the exact exported MP4, runs Groq Whisper (<span className="font-mono font-medium">whisper-large-v3-turbo</span>) with language <span className="font-mono font-medium">hi</span>, computes SHA-256 integrity hashes, and validates container durations without mock data.
           </p>
 
-          {/* File Upload Box */}
-          <div className="space-y-3">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="video/mp4,video/webm,.mp4,.webm"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) handleFileSelected(file);
-                e.target.value = '';
-              }}
-            />
-            <div
-              onClick={() => fileInputRef.current?.click()}
-              className="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-amber-500 dark:hover:border-amber-500 rounded-xl p-6 text-center cursor-pointer transition-colors bg-slate-50/50 dark:bg-slate-950/50"
-            >
-              <Upload className="w-8 h-8 mx-auto text-amber-500 mb-2" />
-              <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                {selectedFile ? selectedFile.name : 'Click to upload exported MP4 video'}
+          {/* Dual File Upload Grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {/* Exported MP4 Upload */}
+            <div className="space-y-2">
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                1. Exported MP4 Video <span className="text-rose-500">*</span>
+              </label>
+              <input
+                ref={exportedInputRef}
+                type="file"
+                accept="video/mp4,video/webm,.mp4,.webm"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) setExportedFile(file);
+                }}
+              />
+              <div
+                onClick={() => exportedInputRef.current?.click()}
+                className="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-amber-500 rounded-xl p-4 text-center cursor-pointer transition-colors bg-slate-50/50 dark:bg-slate-950/50"
+              >
+                <Upload className="w-6 h-6 mx-auto text-amber-500 mb-1" />
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                  {exportedFile ? exportedFile.name : 'Select Exported MP4'}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {exportedFile ? `${(exportedFile.size / (1024 * 1024)).toFixed(2)} MB` : 'Required for audio & video check'}
+                </div>
               </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Supports final rendered .mp4 or .webm files
+            </div>
+
+            {/* Original MP4 Upload (Optional) */}
+            <div className="space-y-2">
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                2. Original Source MP4 <span className="text-slate-400">(Optional for comparison)</span>
+              </label>
+              <input
+                ref={originalInputRef}
+                type="file"
+                accept="video/mp4,video/webm,.mp4,.webm"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) setOriginalFile(file);
+                }}
+              />
+              <div
+                onClick={() => originalInputRef.current?.click()}
+                className="border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-amber-500 rounded-xl p-4 text-center cursor-pointer transition-colors bg-slate-50/50 dark:bg-slate-950/50"
+              >
+                <Upload className="w-6 h-6 mx-auto text-emerald-500 mb-1" />
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                  {originalFile ? originalFile.name : 'Select Original MP4 (Optional)'}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {originalFile ? `${(originalFile.size / (1024 * 1024)).toFixed(2)} MB` : 'Enables Original vs Export comparison'}
+                </div>
               </div>
             </div>
           </div>
 
-          {/* Loading State */}
-          {isVerifying && (
-            <div className="flex flex-col items-center justify-center py-10 space-y-3">
-              <Loader2 className="w-8 h-8 text-amber-500 animate-spin" />
-              <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                Extracting audio & verifying with Groq Whisper...
-              </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Running ffprobe container check, ffmpeg mono WAV extraction, and Whisper transcription.
-              </div>
-            </div>
-          )}
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={handleRunVerification}
+              disabled={isVerifying || !exportedFile}
+              className="px-5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl disabled:opacity-50 transition-colors flex items-center gap-2"
+            >
+              {isVerifying && <Loader2 className="w-4 h-4 animate-spin" />}
+              {isVerifying ? 'Verifying Exported MP4...' : 'Run Production Verification'}
+            </button>
+          </div>
 
           {/* Error Message */}
           {errorMessage && (
@@ -188,13 +235,13 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
 
           {/* Verification Results */}
           {verificationResult && !isVerifying && (
-            <div className="space-y-5">
+            <div className="space-y-5 border-t border-slate-200 dark:border-slate-800 pt-5">
               {/* Status Banner */}
               <div
                 className={`p-4 rounded-xl border flex items-center justify-between ${
                   status === 'PASS'
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
-                    : status === 'BLOCKED'
+                    : status === 'BLOCKED' || status === 'INCONCLUSIVE'
                     ? 'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-400'
                     : 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-400'
                 }`}
@@ -202,20 +249,17 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
                 <div className="flex items-center gap-3">
                   {status === 'PASS' ? (
                     <CheckCircle2 className="w-6 h-6 text-emerald-500" />
-                  ) : status === 'BLOCKED' ? (
+                  ) : status === 'BLOCKED' || status === 'INCONCLUSIVE' ? (
                     <AlertTriangle className="w-6 h-6 text-amber-500" />
                   ) : (
                     <XCircle className="w-6 h-6 text-rose-500" />
                   )}
                   <div>
                     <div className="text-sm font-bold uppercase tracking-wide">
-                      Verification Status: {status}
+                      Overall Verdict: {status}
                     </div>
                     <div className="text-xs opacity-90 mt-0.5">
-                      {verificationResult.reason ||
-                        (status === 'PASS'
-                          ? 'Export verified successfully with Hindi speech and zero English dialogue leakage.'
-                          : 'Export verification detected issues or leakage.')}
+                      {verificationResult.reason || 'Verification completed.'}
                     </div>
                   </div>
                 </div>
@@ -240,34 +284,42 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
                 </div>
               </div>
 
-              {/* Metrics Grid */}
+              {/* Evidence & Integrity Metadata Grid */}
+              <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-2 text-xs font-mono">
+                <div className="text-slate-500 font-semibold uppercase tracking-wider text-[11px] mb-1">
+                  Evidence & Integrity Metadata
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-700 dark:text-slate-300">
+                  <div>Timestamp: <span className="text-slate-900 dark:text-slate-100">{verificationResult.verificationTimestamp}</span></div>
+                  <div>Filename: <span className="text-slate-900 dark:text-slate-100">{verificationResult.evidence?.exportedFilename}</span></div>
+                  <div>File Size: <span className="text-slate-900 dark:text-slate-100">{verificationResult.evidence?.exportedFileSize} bytes</span></div>
+                  <div className="truncate">SHA-256: <span className="text-slate-900 dark:text-slate-100">{verificationResult.evidence?.sha256Hash}</span></div>
+                </div>
+              </div>
+
+              {/* Verification Breakdown Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-1">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Hindi Devanagari</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Audio Verification</div>
                   <div
                     className={`text-sm font-bold ${
-                      verificationResult.hindiDetected ? 'text-emerald-500' : 'text-rose-500'
+                      verificationResult.hindiDetected && !verificationResult.englishLeakageDetected
+                        ? 'text-emerald-500'
+                        : verificationResult.mixedHindiEnglish
+                        ? 'text-amber-500'
+                        : 'text-rose-500'
                     }`}
                   >
-                    {verificationResult.hindiDetected ? 'Detected (PASS)' : 'Not Detected (FAIL)'}
+                    {verificationResult.hindiDetected
+                      ? verificationResult.mixedHindiEnglish
+                        ? 'Mixed Hindi-English'
+                        : 'Pure Hindi Verified'
+                      : 'Audio Unverified'}
                   </div>
                 </div>
 
                 <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-1">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">English Dialogue Leakage</div>
-                  <div
-                    className={`text-sm font-bold ${
-                      verificationResult.englishLeakageDetected
-                        ? 'text-rose-500'
-                        : 'text-emerald-500'
-                    }`}
-                  >
-                    {verificationResult.englishLeakageDetected ? 'Leakage Detected' : 'Clean (No Leakage)'}
-                  </div>
-                </div>
-
-                <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-1">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Duration Preservation</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Video Metadata</div>
                   <div
                     className={`text-sm font-bold ${
                       verificationResult.containerVerification?.durationPreserved
@@ -276,18 +328,33 @@ export const Mp4VerificationModal: React.FC<Mp4VerificationModalProps> = ({
                     }`}
                   >
                     {verificationResult.containerVerification?.durationPreserved
-                      ? `${verificationResult.containerVerification.exportedDurationSec}s (Matched)`
+                      ? `${verificationResult.containerVerification.exportedDurationSec}s (Preserved)`
                       : `${verificationResult.containerVerification?.exportedDurationSec || 0}s`}
+                  </div>
+                </div>
+
+                <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-1">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Original vs Exported</div>
+                  <div
+                    className={`text-sm font-bold ${
+                      verificationResult.originalVsExportComparison?.status === 'PASS'
+                        ? 'text-emerald-500'
+                        : verificationResult.originalVsExportComparison?.status === 'NOT_TESTED'
+                        ? 'text-slate-400'
+                        : 'text-rose-500'
+                    }`}
+                  >
+                    {verificationResult.originalVsExportComparison?.status || 'NOT_TESTED'}
                   </div>
                 </div>
               </div>
 
-              {/* Whisper Transcript */}
+              {/* Complete Whisper Transcript */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Actual Whisper Transcript ({verificationResult.independentHindiVerification?.model || 'whisper-large-v3-turbo'})
+                  Complete Whisper Transcript ({verificationResult.independentHindiVerification?.model || 'whisper-large-v3-turbo'} · {verificationResult.independentHindiVerification?.language || 'hi'})
                 </div>
-                <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-4 text-xs font-mono text-slate-800 dark:text-slate-200 max-h-40 overflow-y-auto whitespace-pre-wrap">
+                <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-4 text-xs font-mono text-slate-800 dark:text-slate-200 max-h-44 overflow-y-auto whitespace-pre-wrap">
                   {verificationResult.independentHindiVerification?.independentHindiTranscript ||
                     '(No transcript returned)'}
                 </div>

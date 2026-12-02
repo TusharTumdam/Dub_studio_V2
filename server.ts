@@ -5,10 +5,14 @@ import fs from 'fs';
 import os from 'os';
 import { execFileSync } from 'child_process';
 import dotenv from 'dotenv';
+import multer from 'multer';
+import crypto from 'crypto';
 
 import { GoogleGenAI } from '@google/genai';
 
 dotenv.config({ override: true });
+
+const upload = multer({ limits: { fileSize: 100 * 1024 * 1024 } });
 
 function getGroqTranslationModel(): { model: string | null; misconfigured: boolean } {
   const configured = (process.env.GROQ_TRANSLATION_MODEL || '').trim();
@@ -1964,10 +1968,14 @@ export function evaluateExportVerificationStatus(params: {
   whisperOk?: boolean;
   whisperStatus?: number;
   transcript?: string;
+  hasOriginalMp4?: boolean;
+  durationPreserved?: boolean;
+  frameRatePreserved?: boolean;
 }): {
-  finalVerificationStatus: 'PASS' | 'FAIL' | 'BLOCKED';
+  finalVerificationStatus: 'PASS' | 'FAIL' | 'BLOCKED' | 'INCONCLUSIVE';
   hindiDetected: boolean;
   englishLeakageDetected: boolean;
+  mixedHindiEnglish: boolean;
   confidence: 'high' | 'low' | 'inconclusive';
   reason: string;
 } {
@@ -1977,6 +1985,7 @@ export function evaluateExportVerificationStatus(params: {
       finalVerificationStatus: 'BLOCKED',
       hindiDetected: false,
       englishLeakageDetected: false,
+      mixedHindiEnglish: false,
       confidence: 'inconclusive',
       reason: 'Missing Groq API key. Verification blocked.',
     };
@@ -1987,6 +1996,7 @@ export function evaluateExportVerificationStatus(params: {
       finalVerificationStatus: 'BLOCKED',
       hindiDetected: false,
       englishLeakageDetected: false,
+      mixedHindiEnglish: false,
       confidence: 'inconclusive',
       reason: `Whisper API failed with non-2xx status (${params.whisperStatus || 'unknown'}). Verification blocked with safe error code.`,
     };
@@ -1998,6 +2008,7 @@ export function evaluateExportVerificationStatus(params: {
       finalVerificationStatus: 'BLOCKED',
       hindiDetected: false,
       englishLeakageDetected: false,
+      mixedHindiEnglish: false,
       confidence: 'inconclusive',
       reason: 'Empty or unusable Whisper transcript. Verification blocked.',
     };
@@ -2012,6 +2023,7 @@ export function evaluateExportVerificationStatus(params: {
       finalVerificationStatus: 'FAIL',
       hindiDetected: false,
       englishLeakageDetected: false,
+      mixedHindiEnglish: false,
       confidence: 'low',
       reason: 'No sufficient Devanagari Hindi text detected in transcription.',
     };
@@ -2028,14 +2040,27 @@ export function evaluateExportVerificationStatus(params: {
   }
 
   const englishLeakageDetected = latinWordTokens.length >= 6 && substantialEnglishHits >= 3;
+  const mixedHindiEnglish = devanagariCount > 0 && latinWordTokens.length > 0 && !englishLeakageDetected;
 
   if (englishLeakageDetected) {
     return {
       finalVerificationStatus: 'FAIL',
       hindiDetected: true,
       englishLeakageDetected: true,
+      mixedHindiEnglish: false,
       confidence: 'high',
       reason: 'Confirmed substantial English dialogue leakage detected alongside Hindi speech.',
+    };
+  }
+
+  if (params.hasOriginalMp4 === true && (params.durationPreserved === false || params.frameRatePreserved === false)) {
+    return {
+      finalVerificationStatus: 'FAIL',
+      hindiDetected: true,
+      englishLeakageDetected: false,
+      mixedHindiEnglish,
+      confidence: 'high',
+      reason: 'Container verification failed: duration or frame rate not preserved against original source MP4.',
     };
   }
 
@@ -2043,17 +2068,19 @@ export function evaluateExportVerificationStatus(params: {
     finalVerificationStatus: 'PASS',
     hindiDetected: true,
     englishLeakageDetected: false,
+    mixedHindiEnglish,
     confidence: devanagariCount > 10 ? 'high' : 'low',
-    reason: 'Hindi speech detected without confirmed substantial English dialogue leakage.',
+    reason: mixedHindiEnglish
+      ? 'Valid Hindi-English code-switching speech detected without substantial English leakage.'
+      : 'Hindi speech detected without confirmed substantial English dialogue leakage.',
   };
 }
 
-// Independent Exported MP4 Verification Endpoint:
-// 1. Probes original vs exported MP4 video frame rate & duration via ffprobe
-// 2. Extracts the exported MP4 audio track to 16kHz PCM WAV via ffmpeg
-// 3. Measures acoustic onset/offset offsets for the first 10s, middle, and final 10s against original dialogue segments
-// 4. Independently transcribes the exported MP4 audio track with Groq Whisper (language=hi) to verify real Hindi dialogue
-app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
+// Independent Exported MP4 Verification Endpoint (with multer multipart support, SHA-256 hash & original comparison):
+app.post('/api/dubbing/verify-exported-mp4', upload.fields([
+  { name: 'exportedMp4', maxCount: 1 },
+  { name: 'originalMp4', maxCount: 1 }
+]), async (req: any, res: any) => {
   const tmpDir = os.tmpdir();
   const jobId = `chitravani-verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const origMp4Path = path.join(tmpDir, `${jobId}-orig.mp4`);
@@ -2064,33 +2091,78 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
     for (const p of [origMp4Path, exportedMp4Path, extractedWavPath]) {
       try {
         if (fs.existsSync(p)) fs.unlinkSync(p);
-      } catch {
-        // ignore cleanup error
-      }
+      } catch {}
     }
   };
 
   try {
-    const {
-      originalVideoBase64,
-      exportedMp4Base64,
-      segments = [],
-    } = req.body || {};
+    let exportedBuf: Buffer | null = null;
+    let originalBuf: Buffer | null = null;
+    let exportedFilename = 'exported.mp4';
 
-    if (!exportedMp4Base64) {
+    const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
+    if (files?.exportedMp4?.[0]) {
+      exportedBuf = files.exportedMp4[0].buffer;
+      exportedFilename = files.exportedMp4[0].originalname;
+    } else if (req.body?.exportedMp4Base64) {
+      exportedBuf = Buffer.from(req.body.exportedMp4Base64, 'base64');
+    }
+
+    if (files?.originalMp4?.[0]) {
+      originalBuf = files.originalMp4[0].buffer;
+    } else if (req.body?.originalVideoBase64) {
+      originalBuf = Buffer.from(req.body.originalVideoBase64, 'base64');
+    }
+
+    if (!exportedBuf) {
+      cleanup();
       return res.status(400).json({
         status: 'BLOCKED',
-        error: 'No exportedMp4Base64 provided for independent MP4 verification.',
+        error: 'No exported MP4 file provided for verification.',
       });
     }
 
-    const exportedBuf = Buffer.from(exportedMp4Base64, 'base64');
     fs.writeFileSync(exportedMp4Path, exportedBuf);
+    const sha256Hash = crypto.createHash('sha256').update(exportedBuf).digest('hex');
+    const verificationTimestamp = new Date().toISOString();
+
+    let segments = [];
+    try {
+      if (typeof req.body?.segments === 'string') {
+        segments = JSON.parse(req.body.segments);
+      } else if (Array.isArray(req.body?.segments)) {
+        segments = req.body.segments;
+      }
+    } catch {
+      segments = [];
+    }
 
     let origProbe: any = null;
-    if (originalVideoBase64) {
-      fs.writeFileSync(origMp4Path, Buffer.from(originalVideoBase64, 'base64'));
-      const origProbeRaw = execFileSync(
+    let hasOriginalMp4 = false;
+    if (originalBuf) {
+      hasOriginalMp4 = true;
+      fs.writeFileSync(origMp4Path, originalBuf);
+      try {
+        const origProbeRaw = execFileSync(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-show_entries',
+            'format=duration,size:stream=index,codec_type,codec_name,r_frame_rate,start_time,duration',
+            '-of',
+            'json',
+            origMp4Path,
+          ],
+          { stdio: 'pipe', timeout: 20000 }
+        ).toString();
+        origProbe = JSON.parse(origProbeRaw);
+      } catch {}
+    }
+
+    let expProbe: any = null;
+    try {
+      const expProbeRaw = execFileSync(
         'ffprobe',
         [
           '-v',
@@ -2099,27 +2171,18 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
           'format=duration,size:stream=index,codec_type,codec_name,r_frame_rate,start_time,duration',
           '-of',
           'json',
-          origMp4Path,
+          exportedMp4Path,
         ],
         { stdio: 'pipe', timeout: 20000 }
       ).toString();
-      origProbe = JSON.parse(origProbeRaw);
+      expProbe = JSON.parse(expProbeRaw);
+    } catch (err: any) {
+      cleanup();
+      return res.status(422).json({
+        status: 'BLOCKED',
+        error: 'Invalid exported MP4 container or ffprobe probe failure.',
+      });
     }
-
-    const expProbeRaw = execFileSync(
-      'ffprobe',
-      [
-        '-v',
-        'error',
-        '-show_entries',
-        'format=duration,size:stream=index,codec_type,codec_name,r_frame_rate,start_time,duration',
-        '-of',
-        'json',
-        exportedMp4Path,
-      ],
-      { stdio: 'pipe', timeout: 20000 }
-    ).toString();
-    const expProbe = JSON.parse(expProbeRaw);
 
     const origVideoStream = origProbe?.streams?.find((s: any) => s.codec_type === 'video');
     const expVideoStream = expProbe?.streams?.find((s: any) => s.codec_type === 'video');
@@ -2130,28 +2193,59 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
     const originalDurationSec = Number(origProbe?.format?.duration || expProbe?.format?.duration || 0);
     const exportedDurationSec = Number(expProbe?.format?.duration || 0);
 
-    // Extract exported MP4 audio to 16kHz mono PCM WAV
-    execFileSync(
-      'ffmpeg',
-      [
-        '-y',
-        '-i',
-        exportedMp4Path,
-        '-ac',
-        '1',
-        '-ar',
-        '16000',
-        '-f',
-        'wav',
-        extractedWavPath,
-      ],
-      { stdio: 'pipe', timeout: 30000 }
-    );
+    const frameRatePreserved = originalFrameRate === exportedFrameRate;
+    const durationPreserved = Math.abs(originalDurationSec - exportedDurationSec) <= 0.15;
+
+    let originalVsExportComparison: {
+      tested: boolean;
+      status: 'PASS' | 'FAIL' | 'NOT_TESTED';
+      details: string;
+    } = {
+      tested: false,
+      status: 'NOT_TESTED',
+      details: 'Original source MP4 not supplied for comparison.',
+    };
+
+    if (hasOriginalMp4) {
+      const cmpPass = frameRatePreserved && durationPreserved;
+      originalVsExportComparison = {
+        tested: true,
+        status: cmpPass ? 'PASS' : 'FAIL',
+        details: cmpPass
+          ? 'Original and exported MP4 frame rates and durations match successfully.'
+          : 'Mismatch detected between original and exported MP4 frame rate or duration.',
+      };
+    }
+
+    // Extract audio via ffmpeg
+    try {
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          exportedMp4Path,
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-f',
+          'wav',
+          extractedWavPath,
+        ],
+        { stdio: 'pipe', timeout: 30000 }
+      );
+    } catch (err: any) {
+      cleanup();
+      return res.status(422).json({
+        status: 'BLOCKED',
+        error: 'FFmpeg audio extraction failed from exported MP4.',
+      });
+    }
 
     const extractedWavBuf = fs.readFileSync(extractedWavPath);
     const parsedExportWav = parsePcmWavFloatSamples(extractedWavBuf);
 
-    // Measure acoustic onset/offset in the exported MP4 audio for each dialogue segment
     const segmentMeasurements = Array.isArray(segments)
       ? segments.map((seg: any, idx: number) => {
           const origStart = Number(seg.originalStartTime ?? seg.startTime ?? 0);
@@ -2167,7 +2261,6 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
             const win = Math.max(64, Math.floor(0.02 * sr));
             const step = Math.max(16, Math.floor(0.005 * sr));
 
-            // Compute local dynamic threshold
             let peakRms = 0;
             for (let i = searchMin; i + win <= searchMax; i += step) {
               let sum = 0;
@@ -2193,32 +2286,16 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
             }
           }
 
-          const onsetOffsetMs =
-            measuredStart !== null ? Math.round((measuredStart - origStart) * 1000) : null;
-          const endOffsetMs =
-            measuredEnd !== null ? Math.round((measuredEnd - origEnd) * 1000) : null;
-
-          const zone =
-            origStart < 10
-              ? 'first_10s'
-              : exportedDurationSec > 20 && origEnd >= exportedDurationSec - 10
-              ? 'final_10s'
-              : 'middle';
+          const onsetOffsetMs = measuredStart !== null ? Math.round((measuredStart - origStart) * 1000) : null;
+          const endOffsetMs = measuredEnd !== null ? Math.round((measuredEnd - origEnd) * 1000) : null;
 
           return {
             index: idx + 1,
             id: seg.id,
-            zone,
             speaker: seg.speaker,
-            gender: seg.gender,
-            kokoroVoiceId: seg.kokoroVoiceId,
             originalStartTime: origStart,
             originalEndTime: origEnd,
             originalDurationSec: origDur,
-            rawHindiDurationSec: seg.rawAudioDuration ?? null,
-            fittedHindiDurationSec: seg.fittedAudioDuration ?? null,
-            timeStretchRatio: seg.timeStretchRatio ?? 1.0,
-            timingFitStatus: seg.timingFitStatus || 'exact_fit',
             exportedMeasuredStartSec: measuredStart,
             exportedMeasuredEndSec: measuredEnd,
             onsetOffsetMs,
@@ -2227,11 +2304,9 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
         })
       : [];
 
-    // Independently transcribe the exported MP4 audio track with Groq Whisper (language=hi)
     const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
     let independentHindiTranscript = '';
     let independentWhisperSegments: any[] = [];
-    let devanagariVerified = false;
     let whisperStatus: number | undefined = undefined;
     let whisperOk: boolean | undefined = undefined;
 
@@ -2262,29 +2337,33 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
       );
       parts.push(Buffer.from(`--${boundary}--\r\n`));
 
-      await waitForGroqWhisperSlot();
-      const whisperRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${groqApiKey}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body: Buffer.concat(parts),
-      });
+      try {
+        await waitForGroqWhisperSlot();
+        const whisperRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${groqApiKey}`,
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          },
+          body: Buffer.concat(parts),
+        });
 
-      whisperStatus = whisperRes.status;
-      whisperOk = whisperRes.ok;
+        whisperStatus = whisperRes.status;
+        whisperOk = whisperRes.ok;
 
-      if (whisperRes.ok) {
-        const wJson: any = await whisperRes.json();
-        independentHindiTranscript = String(wJson?.text || '').trim();
-        independentWhisperSegments = Array.isArray(wJson?.segments)
-          ? wJson.segments.map((s: any) => ({
-              start: Number((s.start || 0).toFixed(2)),
-              end: Number((s.end || 0).toFixed(2)),
-              text: String(s.text || '').trim(),
-            }))
-          : [];
+        if (whisperRes.ok) {
+          const wJson: any = await whisperRes.json();
+          independentHindiTranscript = String(wJson?.text || '').trim();
+          independentWhisperSegments = Array.isArray(wJson?.segments)
+            ? wJson.segments.map((s: any) => ({
+                start: Number((s.start || 0).toFixed(2)),
+                end: Number((s.end || 0).toFixed(2)),
+                text: String(s.text || '').trim(),
+              }))
+            : [];
+        }
+      } catch {
+        whisperOk = false;
       }
     }
 
@@ -2295,25 +2374,36 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
       whisperOk,
       whisperStatus,
       transcript: independentHindiTranscript,
+      hasOriginalMp4,
+      durationPreserved,
+      frameRatePreserved,
     });
 
-    const { finalVerificationStatus, hindiDetected, englishLeakageDetected } = decision;
+    const { finalVerificationStatus, hindiDetected, englishLeakageDetected, mixedHindiEnglish, reason } = decision;
 
     return res.json({
       status: finalVerificationStatus,
       finalVerificationStatus,
       hindiDetected,
       englishLeakageDetected,
+      mixedHindiEnglish,
+      reason,
+      verificationTimestamp,
+      evidence: {
+        exportedFilename,
+        exportedFileSize: exportedBuf.length,
+        sha256Hash,
+      },
+      originalVsExportComparison,
       containerVerification: {
         originalFrameRate,
         exportedFrameRate,
-        frameRatePreserved: originalFrameRate === exportedFrameRate,
+        frameRatePreserved,
         originalDurationSec,
         exportedDurationSec,
-        durationPreserved: Math.abs(originalDurationSec - exportedDurationSec) <= 0.15,
+        durationPreserved,
         videoStartTimeSec: Number(expVideoStream?.start_time || 0),
         audioStartTimeSec: Number(expAudioStream?.start_time || 0),
-        exportedByteSize: exportedBuf.length,
       },
       independentHindiVerification: {
         provider: 'groq_whisper',
@@ -2322,6 +2412,7 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
         devanagariVerified: hindiDetected,
         hindiDetected,
         englishLeakageDetected,
+        mixedHindiEnglish,
         independentHindiTranscript,
         independentWhisperSegments,
       },
@@ -2330,7 +2421,7 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
   } catch (err: any) {
     cleanup();
     return res.status(500).json({
-      status: 'FAIL',
+      status: 'BLOCKED',
       error: err?.message || 'Independent exported MP4 verification failed.',
     });
   }

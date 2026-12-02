@@ -1804,7 +1804,7 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
       targetHeight = 1080;
     }
 
-    const videoFilter = `scale=w=${targetWidth}:h=${targetHeight}:force_original_aspect_ratio=decrease,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p`;
+    const videoFilter = `scale=w=${targetWidth}:h=${targetHeight}:force_original_aspect_ratio=decrease,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p,tpad=stop_mode=clone`;
 
     const videoBuf = Buffer.from(videoBase64, 'base64');
     const audioBuf = Buffer.from(audioWavBase64, 'base64');
@@ -1813,13 +1813,11 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
     fs.writeFileSync(inAudioPath, audioBuf);
 
     // Re-encode video stream to H.264 at true constant 30 CFR FPS with target resolution scaling/padding,
-    // and resample audio to 44.1kHz stereo AAC at 192kbps.
+    // preset veryfast, CRF 23, and tpad to match audio duration perfectly.
     execFileSync(
       'ffmpeg',
       [
         '-y',
-        '-r',
-        '30',
         '-fflags',
         '+genpts',
         '-i',
@@ -1833,9 +1831,9 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
         '-c:v',
         'libx264',
         '-preset',
-        'medium',
+        'veryfast',
         '-crf',
-        '17',
+        '23',
         '-filter:v',
         videoFilter,
         '-vsync',

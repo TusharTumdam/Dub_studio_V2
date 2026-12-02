@@ -1064,11 +1064,20 @@ export async function renderMixedMasterBuffer(
     const highSfxL = midL - hpL;
     const highSfxR = midR - hpR;
 
+    let isActiveDialogueTime = false;
+    for (const item of decodedSegments) {
+      if (t >= item.playStart && t <= item.playStart + item.playDuration) {
+        isActiveDialogueTime = true;
+        break;
+      }
+    }
+
     if (mixConfig.vocalIsolationEnabled) {
-      // Gentle center suppression for original speech while fully preserving BGM and all environmental SFX
+      // Aggressive center suppression during active dialogue intervals to eliminate English voice leakage, while preserving BGM and SFX
       const centerSum = (rawL + rawR) * 0.5;
-      const cleanL = rawL - centerSum * 0.35;
-      const cleanR = rawR - centerSum * 0.35;
+      const suppressionFactor = isActiveDialogueTime ? 0.98 : 0.35;
+      const cleanL = rawL - centerSum * suppressionFactor;
+      const cleanR = rawR - centerSum * suppressionFactor;
       bgmL[i] = cleanL * 0.90;
       bgmR[i] = cleanR * 0.90;
     } else {

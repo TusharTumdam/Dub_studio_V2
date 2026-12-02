@@ -1217,13 +1217,12 @@ Rules:
     let adapted: any;
     try {
       adapted = JSON.parse(jsonStr);
-    } catch {
-      adapted = segments.map((seg: any) => ({
-        id: seg.id,
-        hindiDevanagari: polishToNaturalSpokenIndianHindi(seg.englishText || '').devanagari || seg.englishText,
-        hinglishRoman: seg.englishText || '',
-        emotionPrompt: 'Natural conversational Indian voiceover',
-      }));
+    } catch (parseErr: any) {
+      return res.status(422).json({
+        error: `Translation JSON parsing failed: ${parseErr?.message || 'Invalid JSON'}. English fallback is strictly prohibited.`,
+        status: 'FAILED',
+        code: 'TRANSLATION_JSON_PARSE_ERROR',
+      });
     }
 
     if (!Array.isArray(adapted)) {
@@ -1237,17 +1236,20 @@ Rules:
     });
 
     const polishedAdapted = segments.map((source: any, idx: number) => {
-      let item = adaptedById.get(String(source.id)) || adapted[idx] || adapted[0];
-      const rawHindi = String(item?.hindiDevanagari || source?.englishText || '');
+      const item = adaptedById.get(String(source.id)) || adapted[idx];
+      if (!item || !item.hindiDevanagari || typeof item.hindiDevanagari !== 'string' || !item.hindiDevanagari.trim()) {
+        throw new Error(`Translation Error: Segment ID '${source.id}' has missing or invalid Hindi Devanagari translation. Fallback to English is strictly prohibited.`);
+      }
+      const rawHindi = String(item.hindiDevanagari);
       const hindi = polishToNaturalSpokenIndianHindi(rawHindi).devanagari || rawHindi;
 
       return {
         id: source.id,
         hindiDevanagari: hindi,
-        hinglishRoman: String(item?.hinglishRoman || hindi),
-        emotionPrompt: String(item?.emotionPrompt || 'Natural conversational Indian voiceover'),
-        hindiSyllables: Number(item?.hindiSyllables) || Math.max(6, Math.round(hindi.length / 2.6)),
-        englishSyllables: Number(item?.englishSyllables) || Math.max(6, Math.round(String(source.englishText || '').length / 3.2)),
+        hinglishRoman: String(item.hinglishRoman || hindi),
+        emotionPrompt: String(item.emotionPrompt || 'Natural conversational Indian voiceover'),
+        hindiSyllables: Number(item.hindiSyllables) || Math.max(6, Math.round(hindi.length / 2.6)),
+        englishSyllables: Number(item.englishSyllables) || Math.max(6, Math.round(String(source.englishText || '').length / 3.2)),
       };
     });
 

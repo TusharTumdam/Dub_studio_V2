@@ -1008,8 +1008,8 @@ export async function renderMixedMasterBuffer(
         playStart,
         playDuration: fitResult.fittedAudioDuration,
       });
-    } catch {
-      // Skip malformed segment buffer
+    } catch (err: any) {
+      throw new Error(`CRITICAL AUDIO ERROR: Segment #${seg.index + 1} has malformed or undecodable WAV data: ${err?.message || 'decoding failed'}. Export aborted with zero fallback.`);
     }
   }
 

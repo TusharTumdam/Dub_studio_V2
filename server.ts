@@ -1235,23 +1235,28 @@ Rules:
       if (!adaptedById.has(`seg-${idx + 1}`)) adaptedById.set(`seg-${idx + 1}`, item);
     });
 
-    const polishedAdapted = segments.map((source: any, idx: number) => {
-      const item = adaptedById.get(String(source.id)) || adapted[idx];
+    const polishedAdapted: any[] = [];
+    for (const source of segments) {
+      const item = adaptedById.get(String(source.id));
       if (!item || !item.hindiDevanagari || typeof item.hindiDevanagari !== 'string' || !item.hindiDevanagari.trim()) {
-        throw new Error(`Translation Error: Segment ID '${source.id}' has missing or invalid Hindi Devanagari translation. Fallback to English is strictly prohibited.`);
+        return res.status(422).json({
+          error: `Translation Error: Segment ID '${source.id}' has missing, unmatched, or invalid Hindi Devanagari translation. Positional and English source text fallbacks are strictly prohibited.`,
+          status: 'FAILED',
+          code: 'STRICT_ID_MATCH_FAILED',
+        });
       }
       const rawHindi = String(item.hindiDevanagari);
       const hindi = polishToNaturalSpokenIndianHindi(rawHindi).devanagari || rawHindi;
 
-      return {
+      polishedAdapted.push({
         id: source.id,
         hindiDevanagari: hindi,
         hinglishRoman: String(item.hinglishRoman || hindi),
         emotionPrompt: String(item.emotionPrompt || 'Natural conversational Indian voiceover'),
         hindiSyllables: Number(item.hindiSyllables) || Math.max(6, Math.round(hindi.length / 2.6)),
         englishSyllables: Number(item.englishSyllables) || Math.max(6, Math.round(String(source.englishText || '').length / 3.2)),
-      };
-    });
+      });
+    }
 
     return res.json({
       adapted: polishedAdapted,

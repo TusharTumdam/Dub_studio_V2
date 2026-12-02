@@ -1029,10 +1029,13 @@ export async function renderMixedMasterBuffer(
   const origSR = originalBuffer.sampleRate;
   const origLen = origCh0.length;
 
-  // Deep sub-bass (<110Hz) filter state for music rhythm without male vocal fundamental (>115Hz)
+  // Multi-band filter state for sub-bass (<110Hz) and high-frequency ambient/SFX (>3.5kHz) retention
   let lpL = 0;
   let lpR = 0;
+  let hpL = 0;
+  let hpR = 0;
   const lpAlpha = 0.022;
+  const hpAlpha = 0.35;
   const yieldChunkFrames = 240000; // Yield every 10s of audio so the UI thread never freezes
 
   for (let i = 0; i < totalFrames; i++) {
@@ -1044,16 +1047,24 @@ export async function renderMixedMasterBuffer(
     const rawL = origIdx < origLen ? origCh0[origIdx] : 0;
     const rawR = origIdx < origLen ? origCh1[origIdx] : 0;
 
-    // A) Stereo Side-Channel Music (L - R): cancels 100% of center narrator vocals while keeping stereo music!
-    const sideMusic = (rawL - rawR) * 0.8;
+    // A) Stereo Side-Channel Music (L - R): cancels center narrator vocals while keeping stereo music!
+    const sideMusic = (rawL - rawR) * 0.75;
 
     // B) Deep sub-bass (<110Hz) below human speech frequencies
     lpL += lpAlpha * (rawL - lpL);
     lpR += lpAlpha * (rawR - lpR);
 
+    // C) High-frequency ambient / SFX preservation (>3.5kHz)
+    const midL = rawL - lpL;
+    const midR = rawR - lpR;
+    hpL += hpAlpha * (midL - hpL);
+    hpR += hpAlpha * (midR - hpR);
+    const highSfxL = midL - hpL;
+    const highSfxR = midR - hpR;
+
     if (mixConfig.vocalIsolationEnabled) {
-      bgmL[i] = sideMusic + lpL * 0.22;
-      bgmR[i] = -sideMusic + lpR * 0.22;
+      bgmL[i] = sideMusic + lpL * 0.25 + highSfxL * 0.35;
+      bgmR[i] = -sideMusic + lpR * 0.25 + highSfxR * 0.35;
     } else {
       bgmL[i] = rawL * 0.45;
       bgmR[i] = rawR * 0.45;

@@ -351,12 +351,18 @@ export const VideoMonitor: React.FC<VideoMonitorProps> = ({
       ctx.textAlign = 'left';
     }
 
-    // Subtitle Burn-In Overlay on Video Canvas (so exported videos also include optional burned-in subtitles)
+    // Subtitle Burn-In Overlay on Video Canvas & Source English Subtitle Masking
     if (activeSegment && subtitlesMode !== 'off') {
       ctx.save();
+      // If Hindi/Hinglish dub mode is active, mask bottom 20% of video to cover source hardcoded English subtitles
+      if (audioMode !== 'english_original') {
+        ctx.fillStyle = '#05080F';
+        ctx.fillRect(0, h * 0.80, w, h * 0.20);
+      }
+
       const grad = ctx.createLinearGradient(0, h * 0.72, 0, h);
       grad.addColorStop(0, 'transparent');
-      grad.addColorStop(1, 'rgba(5, 8, 15, 0.88)');
+      grad.addColorStop(1, 'rgba(5, 8, 15, 0.95)');
       ctx.fillStyle = grad;
       ctx.fillRect(0, h * 0.72, w, h * 0.28);
 

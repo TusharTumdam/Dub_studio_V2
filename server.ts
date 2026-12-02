@@ -694,12 +694,20 @@ function analyzeWavSegmentGenderAndPitch(
         )}%)`,
       };
     }
-    if (medianPitchHz <= 164) {
+    if (medianPitchHz <= 165) {
+      if (lexical !== 'uncertain') {
+        return {
+          gender: lexical,
+          estimatedPitchHz: medianPitchHz,
+          confidence: medianConfidence,
+          reason: `Vocal fundamental F0 ~${medianPitchHz} Hz disambiguated as ${lexical} by lexical/speaker cues`,
+        };
+      }
       return {
-        gender: 'male',
+        gender: 'uncertain',
         estimatedPitchHz: medianPitchHz,
         confidence: medianConfidence,
-        reason: `Vocal fundamental F0 ~${medianPitchHz} Hz in male/lower register disambiguated as male`,
+        reason: `Vocal fundamental F0 ~${medianPitchHz} Hz is in ambiguous overlap range (145-165 Hz). Gender requires manual verification.`,
       };
     }
     if (lexical !== 'uncertain') {
@@ -711,10 +719,10 @@ function analyzeWavSegmentGenderAndPitch(
       };
     }
     return {
-      gender: 'male',
+      gender: 'female',
       estimatedPitchHz: medianPitchHz,
       confidence: medianConfidence,
-      reason: `Vocal pitch F0 ~${medianPitchHz} Hz resolved as male speaker register`,
+      reason: `Acoustic vocal pitch F0 ~${medianPitchHz} Hz resolved as female speaker register`,
     };
   }
 
@@ -1776,12 +1784,27 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
   };
 
   try {
-    const { videoBase64, audioWavBase64 } = req.body || {};
+    const { videoBase64, audioWavBase64, resolution = '1080x1920' } = req.body || {};
     if (!videoBase64 || !audioWavBase64) {
       return res.status(400).json({
         error: 'Both videoBase64 and audioWavBase64 are required for frame-accurate MP4 muxing.',
       });
     }
+
+    let targetWidth = 1080;
+    let targetHeight = 1920;
+    if (resolution === '2160x3840') {
+      targetWidth = 2160;
+      targetHeight = 3840;
+    } else if (resolution === '720x1280') {
+      targetWidth = 720;
+      targetHeight = 1280;
+    } else if (resolution === '1080x1080') {
+      targetWidth = 1080;
+      targetHeight = 1080;
+    }
+
+    const videoFilter = `scale=w=${targetWidth}:h=${targetHeight}:force_original_aspect_ratio=decrease,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,format=yuv420p`;
 
     const videoBuf = Buffer.from(videoBase64, 'base64');
     const audioBuf = Buffer.from(audioWavBase64, 'base64');
@@ -1789,12 +1812,16 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
     fs.writeFileSync(inVideoPath, videoBuf);
     fs.writeFileSync(inAudioPath, audioBuf);
 
-    // Copy original video stream (-c:v copy) to preserve 100% original frame rate, timestamps, and visual quality,
-    // and replace the audio track with the time-zero aligned Hindi master WAV encoded as 192kbps AAC.
+    // Re-encode video stream to H.264 at true constant 30 CFR FPS with target resolution scaling/padding,
+    // and resample audio to 44.1kHz stereo AAC at 192kbps.
     execFileSync(
       'ffmpeg',
       [
         '-y',
+        '-r',
+        '30',
+        '-fflags',
+        '+genpts',
         '-i',
         inVideoPath,
         '-i',
@@ -1804,17 +1831,30 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
         '-map',
         '1:a:0',
         '-c:v',
-        'copy',
+        'libx264',
+        '-preset',
+        'medium',
+        '-crf',
+        '17',
+        '-filter:v',
+        videoFilter,
+        '-vsync',
+        'cfr',
+        '-filter:a',
+        'aresample=44100',
         '-c:a',
         'aac',
         '-b:a',
         '192k',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
         '-movflags',
         '+faststart',
-        '-shortest',
         outMp4Path,
       ],
-      { stdio: 'pipe', timeout: 60000 }
+      { stdio: 'pipe', timeout: 90000 }
     );
 
     const muxedMp4Buffer = fs.readFileSync(outMp4Path);

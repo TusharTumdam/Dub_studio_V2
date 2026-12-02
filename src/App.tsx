@@ -308,6 +308,7 @@ export default function App() {
     'Upload your video (or drop it onto the Video Monitor) to automatically dub it into realistic Indian Hindi.'
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [exportResolution, setExportResolution] = useState<'1080x1920' | '2160x3840' | '720x1280' | '1080x1080'>('1080x1920');
 
   // Audio Ducking, Indian Vocal Warmth EQ, SFX Engine Foley & Lip-Sync Configuration
   const [mixConfig, setMixConfig] = useState<AudioMixConfig>({
@@ -2022,6 +2023,7 @@ export default function App() {
             body: JSON.stringify({
               videoBase64,
               audioWavBase64,
+              resolution: exportResolution,
             }),
           });
 
@@ -2715,6 +2717,21 @@ export default function App() {
               <Download className="w-3.5 h-3.5 text-amber-500" />
               Full Stems Package (WAV + BGM + SRT)
             </button>
+
+            {/* Export Resolution Selector */}
+            <div className="relative inline-flex items-center">
+              <select
+                aria-label="Export Resolution"
+                value={exportResolution}
+                onChange={(e) => setExportResolution(e.target.value as any)}
+                className="px-2.5 py-1.5 text-xs font-medium bg-slate-100 dark:bg-slate-955 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none focus:border-amber-500 cursor-pointer"
+              >
+                <option value="1080x1920">Full HD Portrait (1080×1920 · 9:16)</option>
+                <option value="2160x3840">4K Portrait (2160×3840 · 9:16)</option>
+                <option value="720x1280">HD Portrait (720×1280 · 9:16)</option>
+                <option value="1080x1080">Square (1080×1080 · 1:1)</option>
+              </select>
+            </div>
 
             {/* Render & Download Synced Video */}
             <button

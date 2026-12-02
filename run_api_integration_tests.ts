@@ -1,14 +1,18 @@
 import http from 'http';
-import { app } from './server';
 
-console.log('=== CHITRAVANI STUDIO REAL HTTP INTEGRATION TESTS ===');
+console.log('=== CHITRAVANI STUDIO REAL HTTP INTEGRATION TESTS (RELIABILITY HARDENED) ===');
 
-const originalFetch = global.fetch;
-
+// 1. Set NODE_ENV to 'test' BEFORE importing server.ts
 process.env.NODE_ENV = 'test';
 process.env.GROQ_API_KEY = 'test_groq_key_mock';
 
+// 2. Dynamic import of app
+const { app } = await import('./server');
+
+const originalFetch = global.fetch;
+
 async function runRealHttpIntegrationTests() {
+  // 3. Create exactly one HTTP server on ephemeral port
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -33,7 +37,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'OK'
     },
     {
-      name: '2. Missing source ID (undefined/null)',
+      name: '2. Missing source ID (property omitted)',
       payload: {
         segments: [{ englishText: 'Hello' }]
       },
@@ -41,7 +45,15 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'MISSING_SOURCE_SEGMENT_ID'
     },
     {
-      name: '3. Whitespace-only source ID',
+      name: '3. Explicit id: null source ID',
+      payload: {
+        segments: [{ id: null, englishText: 'Hello' }]
+      },
+      expectedStatus: 422,
+      expectedCode: 'MISSING_SOURCE_SEGMENT_ID'
+    },
+    {
+      name: '4. Whitespace-only source ID',
       payload: {
         segments: [{ id: '   ', englishText: 'Hello' }]
       },
@@ -49,7 +61,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'MISSING_SOURCE_SEGMENT_ID'
     },
     {
-      name: '4. Duplicate source IDs',
+      name: '5. Duplicate source IDs',
       payload: {
         segments: [{ id: 's1', englishText: 'A' }, { id: 's1', englishText: 'B' }]
       },
@@ -57,7 +69,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'DUPLICATE_SOURCE_SEGMENT_ID'
     },
     {
-      name: '5. Missing translation IDs (count mismatch)',
+      name: '6. Missing translation IDs (count mismatch)',
       payload: {
         segments: [{ id: 's1', englishText: 'A' }, { id: 's2', englishText: 'B' }]
       },
@@ -70,7 +82,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'TRANSLATION_COUNT_MISMATCH'
     },
     {
-      name: '6. Unknown extra translation IDs',
+      name: '7. Unknown extra translation IDs',
       payload: {
         segments: [{ id: 's1', englishText: 'A' }]
       },
@@ -84,7 +96,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'UNKNOWN_EXTRA_TRANSLATION_ID'
     },
     {
-      name: '7. Duplicate translation IDs',
+      name: '8. Duplicate translation IDs',
       payload: {
         segments: [{ id: 's1', englishText: 'A' }, { id: 's2', englishText: 'B' }]
       },
@@ -98,7 +110,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'DUPLICATE_TRANSLATION_ID'
     },
     {
-      name: '8. English-only translation (lacking Devanagari)',
+      name: '9. English-only translation (lacking Devanagari)',
       payload: {
         segments: [{ id: 's1', englishText: 'Hello' }]
       },
@@ -111,7 +123,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'INVALID_DEVANAGARI_HINDI'
     },
     {
-      name: '9. Romanized-only Hinglish (lacking Devanagari)',
+      name: '10. Romanized-only Hinglish (lacking Devanagari)',
       payload: {
         segments: [{ id: 's1', englishText: 'Hello' }]
       },
@@ -124,7 +136,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'INVALID_DEVANAGARI_HINDI'
     },
     {
-      name: '10. Empty translation',
+      name: '11. Empty translation',
       payload: {
         segments: [{ id: 's1', englishText: 'Hello' }]
       },
@@ -137,7 +149,7 @@ async function runRealHttpIntegrationTests() {
       expectedCode: 'EMPTY_TRANSLATION'
     },
     {
-      name: '11. Mixed Hindi-English translation (contains Devanagari)',
+      name: '12. Mixed Hindi-English translation (contains Devanagari)',
       payload: {
         segments: [{ id: 's1', englishText: 'Hello' }]
       },
@@ -153,39 +165,42 @@ async function runRealHttpIntegrationTests() {
 
   let allPassed = true;
 
-  for (const t of tests) {
-    global.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const urlStr = typeof input === 'string' ? input : input.toString();
-      if (urlStr.includes('api.groq.com')) {
-        return new Response(JSON.stringify(t.mockGroqResponse || { choices: [{ message: { content: '[]' } }] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+  try {
+    for (const t of tests) {
+      global.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if (urlStr.includes('api.groq.com')) {
+          return new Response(JSON.stringify(t.mockGroqResponse || { choices: [{ message: { content: '[]' } }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return originalFetch(input, init);
+      };
+
+      const res = await fetch(`${baseUrl}/api/dubbing/translate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(t.payload),
+      });
+
+      const data = await res.json() as any;
+      const statusMatch = res.status === t.expectedStatus;
+      const codeMatch = t.expectedCode === 'OK' ? res.status === 200 : data.code === t.expectedCode;
+      const pass = statusMatch && codeMatch;
+
+      if (!pass) allPassed = false;
+
+      console.log(`[HTTP INTEGRATION TEST] ${t.name} => Status: ${res.status} (Expected: ${t.expectedStatus}), Code: ${data.code || 'OK'} [${pass ? 'PASS' : 'FAIL'}]`);
+      if (!pass) {
+        console.log('   Response Body:', JSON.stringify(data));
       }
-      return originalFetch(input, init);
-    };
-
-    const res = await fetch(`${baseUrl}/api/dubbing/translate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(t.payload),
-    });
-
-    const data = await res.json() as any;
-    const statusMatch = res.status === t.expectedStatus;
-    const codeMatch = t.expectedCode === 'OK' ? res.status === 200 : data.code === t.expectedCode;
-    const pass = statusMatch && codeMatch;
-
-    if (!pass) allPassed = false;
-
-    console.log(`[HTTP INTEGRATION TEST] ${t.name} => Status: ${res.status} (Expected: ${t.expectedStatus}), Code: ${data.code || 'OK'} [${pass ? 'PASS' : 'FAIL'}]`);
-    if (!pass) {
-      console.log('   Response Body:', JSON.stringify(data));
     }
+  } finally {
+    // 6. Use try/finally to restore fetch and close server
+    global.fetch = originalFetch;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-
-  global.fetch = originalFetch;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
 
   if (!allPassed) {
     console.error('Some real HTTP integration tests failed!');

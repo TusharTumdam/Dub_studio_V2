@@ -220,6 +220,7 @@ export default function App() {
     'bilingual'
   );
   const [lipSyncOverlayEnabled, setLipSyncOverlayEnabled] = useState<boolean>(true);
+  const [appOverlaysEnabled, setAppOverlaysEnabled] = useState<boolean>(false);
 
   const [sourceLanguage, setSourceLanguage] = useState<GlobalSourceLanguage>(
     STUDIO_SAMPLE_REELS[0].sourceLanguage
@@ -2508,6 +2509,7 @@ export default function App() {
               audioMode={audioMode}
               subtitlesMode={subtitlesMode}
               lipSyncOverlayEnabled={lipSyncOverlayEnabled}
+              appOverlaysEnabled={appOverlaysEnabled}
               mixConfig={mixConfig}
               segments={segments}
               hasHindiAudio={hasAnyHindiWav}
@@ -2518,6 +2520,7 @@ export default function App() {
               onChangeAudioMode={handleChangeAudioMode}
               onChangeSubtitlesMode={setSubtitlesMode}
               onToggleLipSyncOverlay={() => setLipSyncOverlayEnabled((v) => !v)}
+              onToggleAppOverlays={() => setAppOverlaysEnabled((v) => !v)}
               canvasRef={canvasRef}
               videoRef={videoRef}
             />

@@ -29,6 +29,7 @@ interface VideoMonitorProps {
   audioMode: 'hindi_master' | 'english_original';
   subtitlesMode: 'hindi' | 'hinglish' | 'bilingual' | 'off';
   lipSyncOverlayEnabled: boolean;
+  appOverlaysEnabled: boolean;
   mixConfig: AudioMixConfig;
   segments: DubbingSegment[];
   hasHindiAudio: boolean;
@@ -39,6 +40,7 @@ interface VideoMonitorProps {
   onChangeAudioMode: (mode: 'hindi_master' | 'english_original') => void;
   onChangeSubtitlesMode: (mode: 'hindi' | 'hinglish' | 'bilingual' | 'off') => void;
   onToggleLipSyncOverlay: () => void;
+  onToggleAppOverlays: () => void;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   videoRef: React.RefObject<HTMLVideoElement | null>;
 }
@@ -56,6 +58,7 @@ export const VideoMonitor: React.FC<VideoMonitorProps> = ({
   audioMode,
   subtitlesMode,
   lipSyncOverlayEnabled,
+  appOverlaysEnabled,
   mixConfig,
   segments,
   hasHindiAudio,
@@ -66,6 +69,7 @@ export const VideoMonitor: React.FC<VideoMonitorProps> = ({
   onChangeAudioMode,
   onChangeSubtitlesMode,
   onToggleLipSyncOverlay,
+  onToggleAppOverlays,
   canvasRef,
   videoRef,
 }) => {
@@ -331,24 +335,26 @@ export const VideoMonitor: React.FC<VideoMonitorProps> = ({
         ctx.fillRect(bx, barBaseY - barHeight / 2, Math.max(2, barStep - 3), barHeight);
       }
 
-      // Top timecode & camera metadata overlay inside video frame
-      ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
-      ctx.font = '600 11px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(
-        `${selectedReel.visualTheme.sceneLabel} · ${
-          audioMode === 'hindi_master' ? 'HINDI 24kHz MASTER' : 'ORIGINAL SOURCE'
-        }`,
-        18,
-        22
-      );
-      ctx.textAlign = 'right';
-      ctx.fillText(
-        `TC ${formatTimecode(currentTime)} / ${formatTimecode(durationSeconds)}`,
-        w - 18,
-        22
-      );
-      ctx.textAlign = 'left';
+      // Top timecode & camera metadata overlay inside video frame (only if appOverlaysEnabled)
+      if (appOverlaysEnabled) {
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
+        ctx.font = '600 11px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `${selectedReel.visualTheme.sceneLabel} · ${
+            audioMode === 'hindi_master' ? 'HINDI 24kHz MASTER' : 'ORIGINAL SOURCE'
+          }`,
+          18,
+          22
+        );
+        ctx.textAlign = 'right';
+        ctx.fillText(
+          `TC ${formatTimecode(currentTime)} / ${formatTimecode(durationSeconds)}`,
+          w - 18,
+          22
+        );
+        ctx.textAlign = 'left';
+      }
     }
 
     // Subtitle Burn-In Overlay on Video Canvas & Source English Subtitle Masking
@@ -686,6 +692,20 @@ export const VideoMonitor: React.FC<VideoMonitorProps> = ({
             >
               <Sliders className="w-3.5 h-3.5" />
               Viseme Mesh
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleAppOverlays}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                appOverlaysEnabled
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-600 dark:text-amber-400'
+                  : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+              }`}
+              title="Toggle application scene labels, watermark and timecode overlays"
+            >
+              <Film className="w-3.5 h-3.5" />
+              Studio Overlays: {appOverlaysEnabled ? 'On' : 'Off'}
             </button>
 
             <div className="flex items-center gap-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1">

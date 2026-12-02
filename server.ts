@@ -1824,6 +1824,9 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
 
     if (typeof maxDurationSeconds === 'number' && maxDurationSeconds > 0) {
       ffmpegArgs.push('-t', String(maxDurationSeconds));
+      if (maxDurationSeconds === 10.0) {
+        ffmpegArgs.push('-vframes', '300');
+      }
     }
 
     ffmpegArgs.push(

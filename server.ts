@@ -20,7 +20,7 @@ function getGroqTranslationModel(): { model: string | null; misconfigured: boole
   return { model: configured, misconfigured: false };
 }
 
-const app = express();
+export const app = express();
 const args = process.argv.slice(2);
 let PORT = Number(process.env.PORT) || 3000;
 let HOST = '0.0.0.0';
@@ -2494,4 +2494,6 @@ async function startServer() {
   });
 }
 
-startServer();
+if (process.env.NODE_ENV !== 'test') {
+  startServer();
+}

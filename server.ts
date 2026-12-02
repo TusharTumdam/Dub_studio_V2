@@ -2197,8 +2197,41 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
 
     cleanup();
 
+    let hindiDetected = false;
+    let englishLeakageDetected = false;
+    let finalVerificationStatus: 'PASS' | 'FAIL' | 'BLOCKED' = 'BLOCKED';
+
+    if (!groqApiKey || !independentHindiTranscript) {
+      finalVerificationStatus = 'BLOCKED';
+    } else {
+      const devanagariMatches = independentHindiTranscript.match(/[\u0900-\u097F]/g);
+      const devanagariCount = devanagariMatches ? devanagariMatches.length : 0;
+      hindiDetected = devanagariCount >= 2 && independentHindiTranscript.length >= 4;
+
+      const latinWords = independentHindiTranscript.match(/[a-zA-Z]{3,}/g) || [];
+      const commonEnglishWords = ['the', 'and', 'for', 'we', 'star', 'ocean', 'launch', 'countdown', 'sequence', 'victory', 'realized', 'signal', 'coming', 'beneath', 'stop', 'call', 'return'];
+      let englishWordHits = 0;
+      for (const w of latinWords) {
+        if (commonEnglishWords.includes(w.toLowerCase())) {
+          englishWordHits++;
+        }
+      }
+      englishLeakageDetected = latinWords.length >= 3 || englishWordHits >= 1;
+
+      if (!hindiDetected) {
+        finalVerificationStatus = 'FAIL';
+      } else if (englishLeakageDetected) {
+        finalVerificationStatus = 'FAIL';
+      } else {
+        finalVerificationStatus = 'PASS';
+      }
+    }
+
     return res.json({
-      status: devanagariVerified ? 'PASS' : 'FAIL',
+      status: finalVerificationStatus,
+      finalVerificationStatus,
+      hindiDetected,
+      englishLeakageDetected,
       containerVerification: {
         originalFrameRate,
         exportedFrameRate,
@@ -2214,7 +2247,9 @@ app.post('/api/dubbing/verify-exported-mp4', async (req, res) => {
         provider: 'groq_whisper',
         model: 'whisper-large-v3-turbo',
         language: 'hi',
-        devanagariVerified,
+        devanagariVerified: hindiDetected,
+        hindiDetected,
+        englishLeakageDetected,
         independentHindiTranscript,
         independentWhisperSegments,
       },
@@ -2352,7 +2387,7 @@ app.get('/api/dubbing/full-production-audit', async (_req, res) => {
         const hindi = Array.isArray(translated)
           ? String(translated.find((item: any) => item?.id === 'audit-1')?.hindiDevanagari || '')
           : '';
-        if (!hindi || !/[\\u0900-\\u097F]/.test(hindi)) {
+        if (!hindi || !/[\u0900-\u097F]/.test(hindi)) {
           throw new Error('Groq response did not contain verified Devanagari Hindi text.');
         }
         auditReport.stages.push({

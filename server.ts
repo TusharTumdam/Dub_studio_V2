@@ -1152,6 +1152,26 @@ app.post('/api/dubbing/translate', async (req, res) => {
       return res.status(400).json({ error: 'No dialogue segments provided for translation.' });
     }
 
+    const sourceIdsSet = new Set<string>();
+    for (const seg of segments) {
+      if (!seg || seg.id === undefined || seg.id === null || typeof seg.id !== 'string' || !seg.id.trim()) {
+        return res.status(422).json({
+          error: 'Source segment contains a missing, null, empty, or whitespace-only ID.',
+          status: 'FAILED',
+          code: 'MISSING_SOURCE_SEGMENT_ID',
+        });
+      }
+      const trimmedId = String(seg.id).trim();
+      if (sourceIdsSet.has(trimmedId)) {
+        return res.status(422).json({
+          error: `Source segments contain duplicate ID '${trimmedId}'. Duplicate source segment IDs are strictly rejected.`,
+          status: 'FAILED',
+          code: 'DUPLICATE_SOURCE_SEGMENT_ID',
+        });
+      }
+      sourceIdsSet.add(trimmedId);
+    }
+
     const modelConfig = getGroqTranslationModel();
     if (modelConfig.misconfigured || !modelConfig.model) {
       return res.status(503).json({
@@ -1233,15 +1253,7 @@ Rules:
       });
     }
 
-    const sourceIds = new Set(segments.map((s: any) => String(s.id).trim()));
-    if (adapted.length !== sourceIds.size) {
-      return res.status(422).json({
-        error: `Translation count mismatch: expected ${sourceIds.size} segments, received ${adapted.length}. Exact one-to-one ID coverage required.`,
-        status: 'FAILED',
-        code: 'TRANSLATION_COUNT_MISMATCH',
-      });
-    }
-
+    const sourceIds = sourceIdsSet;
     const adaptedById = new Map<string, any>();
     for (const item of adapted) {
       if (!item || !item.id) {
@@ -1267,6 +1279,14 @@ Rules:
         });
       }
       adaptedById.set(stringId, item);
+    }
+
+    if (adaptedById.size !== sourceIds.size) {
+      return res.status(422).json({
+        error: `Translation count mismatch: expected ${sourceIds.size} segments, received ${adaptedById.size}. Exact one-to-one ID coverage required.`,
+        status: 'FAILED',
+        code: 'TRANSLATION_COUNT_MISMATCH',
+      });
     }
 
     const devanagariRegex = /[\u0900-\u097F]/;

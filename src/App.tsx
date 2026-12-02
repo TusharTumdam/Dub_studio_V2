@@ -19,6 +19,7 @@ import {
   LogIn,
   LogOut,
   Cloud,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   AdaptationStyle,
@@ -61,6 +62,7 @@ import { AudioDuckingMixer } from './components/AudioDuckingMixer';
 import { ProviderModal } from './components/ProviderModal';
 import { ProjectManagerModal } from './components/ProjectManagerModal';
 import { ImportSrtModal } from './components/ImportSrtModal';
+import { Mp4VerificationModal } from './components/Mp4VerificationModal';
 import { useAuth } from './context/AuthContext';
 import { SavedDubbingProject } from './lib/firebase';
 
@@ -339,6 +341,7 @@ export default function App() {
   const { user, signIn, signOut, isDbConnected } = useAuth();
   const [isProjectModalOpen, setIsProjectModalOpen] = useState<boolean>(false);
   const [isImportSrtModalOpen, setIsImportSrtModalOpen] = useState<boolean>(false);
+  const [isMp4VerificationModalOpen, setIsMp4VerificationModalOpen] = useState<boolean>(false);
   const [currentProjectTitle, setCurrentProjectTitle] = useState<string>(
     STUDIO_SAMPLE_REELS[0].title
   );
@@ -2765,6 +2768,16 @@ export default function App() {
               <Sparkles className="w-3.5 h-3.5" />
               {isExportingVideo ? 'Rendering Video...' : 'Render & Download Synced Video'}
             </button>
+
+            {/* In-App MP4 Verification */}
+            <button
+              type="button"
+              onClick={() => setIsMp4VerificationModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition-colors whitespace-nowrap"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Verify Exported MP4
+            </button>
           </div>
         </section>
       </main>
@@ -2803,6 +2816,13 @@ export default function App() {
         globalVoiceId={globalVoiceId}
         indianDialect={indianDialect}
         onImportSegments={handleImportParsedSrt}
+      />
+
+      {/* In-App MP4 Verification Modal */}
+      <Mp4VerificationModal
+        isOpen={isMp4VerificationModalOpen}
+        onClose={() => setIsMp4VerificationModalOpen(false)}
+        segments={segments}
       />
     </div>
   );

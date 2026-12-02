@@ -983,7 +983,9 @@ export async function renderMixedMasterBuffer(
 
   for (let i = 0; i < sortedSegs.length; i++) {
     const seg = sortedSegs[i];
-    if (!seg.generatedWavBase64) continue;
+    if (!seg.generatedWavBase64) {
+      throw new Error(`CRITICAL: Segment #${seg.index + 1} (${seg.startTime.toFixed(2)}s - ${seg.endTime.toFixed(2)}s) is missing Kokoro Hindi TTS audio. Export stopped: zero original English dialogue leakage permitted.`);
+    }
     try {
       const rawSegAudioBuf = await decodeBase64Audio(seg.generatedWavBase64);
       const nextSeg = i + 1 < sortedSegs.length ? sortedSegs[i + 1] : undefined;
@@ -1063,11 +1065,15 @@ export async function renderMixedMasterBuffer(
     const highSfxR = midR - hpR;
 
     if (mixConfig.vocalIsolationEnabled) {
-      bgmL[i] = sideMusic + lpL * 0.25 + highSfxL * 0.35;
-      bgmR[i] = -sideMusic + lpR * 0.25 + highSfxR * 0.35;
+      // Gentle center suppression for original speech while fully preserving BGM and all environmental SFX
+      const centerSum = (rawL + rawR) * 0.5;
+      const cleanL = rawL - centerSum * 0.35;
+      const cleanR = rawR - centerSum * 0.35;
+      bgmL[i] = cleanL * 0.90;
+      bgmR[i] = cleanR * 0.90;
     } else {
-      bgmL[i] = rawL * 0.45;
-      bgmR[i] = rawR * 0.45;
+      bgmL[i] = rawL * 0.95;
+      bgmR[i] = rawR * 0.95;
     }
   }
 

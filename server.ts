@@ -1784,7 +1784,7 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
   };
 
   try {
-    const { videoBase64, audioWavBase64, resolution = '1080x1920' } = req.body || {};
+    const { videoBase64, audioWavBase64, resolution = '1080x1920', maxDurationSeconds } = req.body || {};
     if (!videoBase64 || !audioWavBase64) {
       return res.status(400).json({
         error: 'Both videoBase64 and audioWavBase64 are required for frame-accurate MP4 muxing.',
@@ -1812,48 +1812,51 @@ app.post('/api/dubbing/export-mp4', async (req, res) => {
     fs.writeFileSync(inVideoPath, videoBuf);
     fs.writeFileSync(inAudioPath, audioBuf);
 
-    // Re-encode video stream to H.264 at true constant 30 CFR FPS with target resolution scaling/padding,
-    // preset veryfast, CRF 23, and tpad to match audio duration perfectly.
-    execFileSync(
-      'ffmpeg',
-      [
-        '-y',
-        '-fflags',
-        '+genpts',
-        '-i',
-        inVideoPath,
-        '-i',
-        inAudioPath,
-        '-map',
-        '0:v:0',
-        '-map',
-        '1:a:0',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '23',
-        '-filter:v',
-        videoFilter,
-        '-vsync',
-        'cfr',
-        '-filter:a',
-        'aresample=44100',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-        '-ar',
-        '44100',
-        '-ac',
-        '2',
-        '-movflags',
-        '+faststart',
-        outMp4Path,
-      ],
-      { stdio: 'pipe', timeout: 90000 }
+    const ffmpegArgs = [
+      '-y',
+      '-fflags',
+      '+genpts',
+      '-i',
+      inVideoPath,
+      '-i',
+      inAudioPath,
+    ];
+
+    if (typeof maxDurationSeconds === 'number' && maxDurationSeconds > 0) {
+      ffmpegArgs.push('-t', String(maxDurationSeconds));
+    }
+
+    ffmpegArgs.push(
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-filter:v',
+      videoFilter,
+      '-vsync',
+      'cfr',
+      '-filter:a',
+      'aresample=44100',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
+      '-movflags',
+      '+faststart',
+      outMp4Path
     );
+
+    execFileSync('ffmpeg', ffmpegArgs, { stdio: 'pipe', timeout: 90000 });
 
     const muxedMp4Buffer = fs.readFileSync(outMp4Path);
     cleanup();

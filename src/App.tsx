@@ -313,8 +313,8 @@ export default function App() {
   // Audio Ducking, Indian Vocal Warmth EQ, SFX Engine Foley & Lip-Sync Configuration
   const [mixConfig, setMixConfig] = useState<AudioMixConfig>({
     hindiVocalGainDb: 2.5,
-    bgmBaseGainDb: -2.0,
-    duckingReductionDb: -16,
+    bgmBaseGainDb: -1.5,
+    duckingReductionDb: -8,
     duckingAttackMs: 45,
     duckingReleaseMs: 280,
     vocalIsolationEnabled: true,
@@ -1964,7 +1964,7 @@ export default function App() {
   };
 
   // Export Composited Lip-Synced Video + Mixed Hindi Master Audio (.webm)
-  const handleExportSyncedVideo = async () => {
+  const handleExportSyncedVideo = async (maxDur?: number) => {
     if (!canvasRef.current || !originalAudioBufferRef.current) return;
     stopPlayback();
     setIsExportingVideo(true);
@@ -1999,6 +1999,13 @@ export default function App() {
         return;
       }
 
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (!seg.generatedWavBase64 || !seg.hindiDevanagari?.trim()) {
+          throw new Error(`Export Aborted: Segment #${i + 1} (${seg.startTime.toFixed(2)}s - ${seg.endTime.toFixed(2)}s) lacks valid Hindi TTS audio or translation. Original English speech fallback is strictly prohibited.`);
+        }
+      }
+
       // Fast & Frame-Accurate Server FFmpeg MP4 Muxer for Uploaded Video Files:
       // Preserves 100% original video frame rate, resolution, and timestamps while muxing the time-zero aligned Hindi Master WAV.
       if (sourceType === 'upload' && uploadedVideoFileRef.current && uploadedVideoFileRef.current.size <= 35 * 1024 * 1024) {
@@ -2011,7 +2018,7 @@ export default function App() {
           const masterWavBuf = encodeAudioBufferToWav(
             audioToMux,
             24000,
-            Math.min(300, audioToMux.duration),
+            Math.min(maxDur || 300, audioToMux.duration),
             0,
             2
           );
@@ -2024,6 +2031,7 @@ export default function App() {
               videoBase64,
               audioWavBase64,
               resolution: exportResolution,
+              maxDurationSeconds: maxDur,
             }),
           });
 
@@ -2378,7 +2386,7 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={handleExportSyncedVideo}
+                onClick={() => handleExportSyncedVideo()}
                 disabled={isExportingVideo}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
               >
@@ -2733,10 +2741,21 @@ export default function App() {
               </select>
             </div>
 
+            {/* Render 10s Test Export */}
+            <button
+              type="button"
+              onClick={() => handleExportSyncedVideo(10.0)}
+              disabled={isExportingVideo}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {isExportingVideo ? 'Rendering...' : 'Render 10s Test Export (300 Frames)'}
+            </button>
+
             {/* Render & Download Synced Video */}
             <button
               type="button"
-              onClick={handleExportSyncedVideo}
+              onClick={() => handleExportSyncedVideo()}
               disabled={isExportingVideo}
               className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg disabled:opacity-50 transition-colors whitespace-nowrap"
             >
